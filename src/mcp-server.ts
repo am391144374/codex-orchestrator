@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { CodexAppServerClient } from "./app-server-client.js";
 import {
   type ApprovalPolicy,
+  cleanupDeadPendingInteractions,
   getConfigPath,
   getOrCreateConversation,
   getStatePath,
@@ -100,20 +101,24 @@ const TOOLS = [
   {
     name: "codex_session",
     description:
-      "Manage Codex orchestration state for the current conversation: enable/disable Codex mode, inspect bound role threads and cache hit stats, wait/interrupt an in-flight turn, fork a role thread, or reset a role/all threads.",
+      "Manage Codex orchestration state for the current conversation: enable/disable Codex mode, inspect bound role threads and cache hit stats, wait/interrupt an in-flight turn, attach an existing local Codex threadId, fork a role thread, or reset a role/all threads.",
     inputSchema: {
       type: "object",
       properties: {
         conversation_id: { type: "string" },
         action: {
           type: "string",
-          enum: ["enable", "disable", "status", "wait", "interrupt", "fork", "reset"],
+          enum: ["enable", "disable", "status", "wait", "interrupt", "attach", "fork", "reset"],
         },
         role: {
           type: "string",
-          description: "Target role for wait/interrupt/fork/reset (optional for reset to clear all).",
+          description: "Target role for wait/interrupt/attach/fork/reset (optional for reset to clear all).",
         },
-        cwd: { type: "string", description: "Optional workspace path to record on enable." },
+        thread_id: {
+          type: "string",
+          description: "Existing persisted Codex threadId to bind when action=attach.",
+        },
+        cwd: { type: "string", description: "Optional workspace path to record on enable/attach." },
         timeout_sec: {
           type: "number",
           description: "Wait slice timeout in seconds for action=wait (default 60s, hard-capped at 90s).",
@@ -300,6 +305,18 @@ async function handleToolCall(name: string, args: Record<string, unknown>): Prom
         action,
         timeoutSec: typeof args.timeout_sec === "number" ? args.timeout_sec : undefined,
       });
+    }
+
+    if (action === "attach") {
+      const threadId = typeof args.thread_id === "string" ? args.thread_id.trim() : "";
+      if (!threadId) throw new Error("thread_id is required when action=attach");
+      const attachedSlot = await client.attachRoleThread({
+        conversationId,
+        role: role || "dev",
+        threadId,
+        cwd,
+      });
+      return { conversationId, attached: attachedSlot };
     }
 
     if (action === "fork") {
@@ -528,6 +545,7 @@ async function handleRpcMessage(msg: Record<string, unknown>): Promise<void> {
 }
 
 export function startMcpServer(): void {
+  cleanupDeadPendingInteractions();
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("line", (line) => {
     const trimmed = line.trim();

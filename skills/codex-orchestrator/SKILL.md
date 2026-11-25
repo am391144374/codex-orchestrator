@@ -38,6 +38,8 @@ Use Antigravity as the **sole user-facing planner & conversation gateway**, and 
 - **Append-only incremental prompts**: Do NOT re-paste long prior plans, file contents, or earlier summaries into subsequent `codex_turn` calls on the same Thread. Refer incrementally (e.g., `"Proceed with Step 2 of the approved plan"` or `"Fix the 2 review findings: ..."`).
 - **Keep parameters locked per Thread**: Do not change sandbox, approval policy, or model mid-task on an active Thread.
 - **Start fresh only when switching unrelated tasks**: Call `codex_session(action="reset", role="dev")` between unrelated large tasks to avoid premature context compaction.
+- **Never `reset` on upstream stalls/timeouts without user confirmation**: If a turn produces no output (`status: "running"`, `usage: null`, empty `recentProgress`), call `codex_session(action="interrupt", role=...)` and report the stall to the user rather than calling `reset` and discarding the warm prompt-cache Thread.
+- **Re-attaching an existing local Thread**: Use `codex_session(action="attach", role="dev", thread_id="<existing_thread_id>")` to bind an existing persisted local Codex Thread to the current conversation without losing its history/cache.
 - **Report cache telemetry every turn**: Always mention the Codex `role`, `model`, `threadId`, and `usage.cacheHitRatePct` (`cachedInputTokens / inputTokens`) returned by `codex_turn` / `codex_review`.
 
 ## 4. Handling Paused Interactions (`status: "awaiting_interaction"`)

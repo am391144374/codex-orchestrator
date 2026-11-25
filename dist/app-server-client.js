@@ -413,6 +413,7 @@ export class CodexAppServerClient {
                 kind: input.kind,
                 summary: input.summary,
                 payload: input.payload,
+                ownerPid: process.pid,
                 createdAt: new Date().toISOString(),
             });
             conv.updatedAt = new Date().toISOString();
@@ -847,5 +848,57 @@ export class CodexAppServerClient {
         conv.updatedAt = new Date().toISOString();
         saveState(state);
         return nextSlot;
+    }
+    async attachRoleThread(input) {
+        await this.ensureStarted();
+        const config = loadConfig();
+        const roleCfg = config.roles[input.role] || config.roles.dev;
+        const resumeParams = {
+            threadId: input.threadId,
+        };
+        const resumed = await this.sendRpc("thread/resume", resumeParams);
+        const resolvedThreadId = resumed.thread?.id || input.threadId;
+        this.loadedThreads.add(resolvedThreadId);
+        this.threadToContext.set(resolvedThreadId, {
+            conversationId: input.conversationId,
+            role: input.role,
+        });
+        const sandboxType = resumed.sandbox && typeof resumed.sandbox === "object" && "type" in resumed.sandbox
+            ? resumed.sandbox.type
+            : "";
+        const resolvedSandbox = sandboxType === "readOnly"
+            ? "read-only"
+            : sandboxType === "workspaceWrite"
+                ? "workspace-write"
+                : sandboxType === "dangerFullAccess"
+                    ? "danger-full-access"
+                    : roleCfg.sandbox;
+        const resolvedApproval = typeof resumed.approvalPolicy === "string"
+            ? resumed.approvalPolicy
+            : roleCfg.approvalPolicy;
+        const state = loadState();
+        const conv = getOrCreateConversation(state, input.conversationId);
+        const slot = {
+            role: input.role,
+            threadId: resolvedThreadId,
+            model: resumed.model || roleCfg.model,
+            reasoningEffort: resumed.reasoningEffort ?? roleCfg.reasoningEffort ?? null,
+            sandbox: resolvedSandbox,
+            approvalPolicy: resolvedApproval,
+            cwd: resumed.cwd || input.cwd || conv.cwd || process.cwd(),
+            turnCount: 0,
+            compactedCount: 0,
+            lastUsage: null,
+            totalInputTokens: 0,
+            totalCachedInputTokens: 0,
+            totalOutputTokens: 0,
+            updatedAt: new Date().toISOString(),
+        };
+        conv.cwd = conv.cwd || slot.cwd;
+        conv.roles[input.role] = slot;
+        conv.pendingInteractions = conv.pendingInteractions.filter((item) => item.role !== input.role);
+        conv.updatedAt = new Date().toISOString();
+        saveState(state);
+        return slot;
     }
 }

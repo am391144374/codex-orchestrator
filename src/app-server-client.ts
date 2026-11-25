@@ -29,6 +29,7 @@ import type { ReviewTarget } from "./protocol/v2/ReviewTarget.js";
 import type { ThreadForkParams } from "./protocol/v2/ThreadForkParams.js";
 import type { ThreadForkResponse } from "./protocol/v2/ThreadForkResponse.js";
 import type { ThreadResumeParams } from "./protocol/v2/ThreadResumeParams.js";
+import type { ThreadResumeResponse } from "./protocol/v2/ThreadResumeResponse.js";
 import type { ThreadStartParams } from "./protocol/v2/ThreadStartParams.js";
 import type { ThreadStartResponse } from "./protocol/v2/ThreadStartResponse.js";
 import type { ThreadTokenUsageUpdatedNotification } from "./protocol/v2/ThreadTokenUsageUpdatedNotification.js";
@@ -544,6 +545,7 @@ export class CodexAppServerClient {
         kind: input.kind,
         summary: input.summary,
         payload: input.payload,
+        ownerPid: process.pid,
         createdAt: new Date().toISOString(),
       });
       conv.updatedAt = new Date().toISOString();
@@ -1059,5 +1061,69 @@ export class CodexAppServerClient {
     conv.updatedAt = new Date().toISOString();
     saveState(state);
     return nextSlot;
+  }
+
+  public async attachRoleThread(input: {
+    conversationId: string;
+    role: string;
+    threadId: string;
+    cwd?: string;
+  }): Promise<RoleSlot> {
+    await this.ensureStarted();
+    const config = loadConfig();
+    const roleCfg = config.roles[input.role] || config.roles.dev;
+    const resumeParams: ThreadResumeParams = {
+      threadId: input.threadId,
+    };
+    const resumed = await this.sendRpc<ThreadResumeResponse>("thread/resume", resumeParams);
+    const resolvedThreadId = resumed.thread?.id || input.threadId;
+    this.loadedThreads.add(resolvedThreadId);
+    this.threadToContext.set(resolvedThreadId, {
+      conversationId: input.conversationId,
+      role: input.role,
+    });
+
+    const sandboxType =
+      resumed.sandbox && typeof resumed.sandbox === "object" && "type" in resumed.sandbox
+        ? resumed.sandbox.type
+        : "";
+    const resolvedSandbox: SandboxMode =
+      sandboxType === "readOnly"
+        ? "read-only"
+        : sandboxType === "workspaceWrite"
+          ? "workspace-write"
+          : sandboxType === "dangerFullAccess"
+            ? "danger-full-access"
+            : roleCfg.sandbox;
+
+    const resolvedApproval: ApprovalPolicy =
+      typeof resumed.approvalPolicy === "string"
+        ? (resumed.approvalPolicy as ApprovalPolicy)
+        : roleCfg.approvalPolicy;
+
+    const state = loadState();
+    const conv = getOrCreateConversation(state, input.conversationId);
+    const slot: RoleSlot = {
+      role: input.role,
+      threadId: resolvedThreadId,
+      model: resumed.model || roleCfg.model,
+      reasoningEffort: resumed.reasoningEffort ?? roleCfg.reasoningEffort ?? null,
+      sandbox: resolvedSandbox,
+      approvalPolicy: resolvedApproval,
+      cwd: resumed.cwd || input.cwd || conv.cwd || process.cwd(),
+      turnCount: 0,
+      compactedCount: 0,
+      lastUsage: null,
+      totalInputTokens: 0,
+      totalCachedInputTokens: 0,
+      totalOutputTokens: 0,
+      updatedAt: new Date().toISOString(),
+    };
+    conv.cwd = conv.cwd || slot.cwd;
+    conv.roles[input.role] = slot;
+    conv.pendingInteractions = conv.pendingInteractions.filter((item) => item.role !== input.role);
+    conv.updatedAt = new Date().toISOString();
+    saveState(state);
+    return slot;
   }
 }

@@ -322,7 +322,73 @@ async function runSuite2MockInteractions() {
     });
     assert.equal(statusAfterSlow.roles.dev.turnCount, 3);
 
-    console.log("SUITE 2 (Mock Approvals, Plan Choice & Sliced Wait Recovery): PASS");
+    // 4. Verify codex_session(action="attach") binds an existing persisted thread via thread/resume
+    const attached = await mcp.callTool("codex_session", {
+      conversation_id: "conv-attach-test",
+      action: "attach",
+      role: "dev",
+      thread_id: "thr_persisted_999",
+    });
+    assert.equal(attached.attached.threadId, "thr_persisted_999");
+    assert.equal(attached.attached.model, "gpt-6.2-sol");
+    assert.equal(attached.attached.reasoningEffort, "xhigh");
+    assert.equal(attached.attached.cwd, "/Volumes/extend/code/lzfun/remdev");
+
+    // 5. Verify dead-PID pendingInteractions are ignored by PreInvocation and pruned on cleanup
+    const { cleanupDeadPendingInteractions, loadState, saveState } = await import(
+      path.join(pluginRoot, "dist", "config.js")
+    );
+    const prevEnvDir = process.env.CODEX_ORCHESTRATOR_DATA_DIR;
+    process.env.CODEX_ORCHESTRATOR_DATA_DIR = dataDir;
+    try {
+      const st = loadState();
+      st.conversations["conv-pid-test"] = {
+        conversationId: "conv-pid-test",
+        roles: {},
+        pendingInteractions: [
+          {
+            interactionId: "int_dead_1",
+            threadId: "thr_1",
+            turnId: "turn_1",
+            role: "dev",
+            kind: "command_approval",
+            summary: "Dead process approval",
+            payload: {},
+            ownerPid: 99999999,
+            createdAt: new Date().toISOString(),
+          },
+          {
+            interactionId: "int_alive_1",
+            threadId: "thr_2",
+            turnId: "turn_2",
+            role: "dev",
+            kind: "user_input",
+            summary: "Alive process question",
+            payload: {},
+            ownerPid: process.pid,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+        updatedAt: new Date().toISOString(),
+      };
+      saveState(st);
+
+      const preHook = await runHook("pre-invocation", { conversationId: "conv-pid-test", invocationNum: 0 }, env);
+      const msg = preHook.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+      assert.ok(msg.includes("int_alive_1"), "Live-PID pending interaction must be injected");
+      assert.ok(!msg.includes("int_dead_1"), "Dead-PID pending interaction must be filtered out");
+
+      const removed = cleanupDeadPendingInteractions();
+      assert.equal(removed, 1);
+      const afterClean = loadState().conversations["conv-pid-test"].pendingInteractions;
+      assert.equal(afterClean.length, 1);
+      assert.equal(afterClean[0].interactionId, "int_alive_1");
+    } finally {
+      if (prevEnvDir === undefined) delete process.env.CODEX_ORCHESTRATOR_DATA_DIR;
+      else process.env.CODEX_ORCHESTRATOR_DATA_DIR = prevEnvDir;
+    }
+
+    console.log("SUITE 2 (Mock Approvals, Plan Choice, Sliced Wait, Attach & PID Cleanup): PASS");
   } finally {
     mcp.close();
     rmSync(dataDir, { recursive: true, force: true });

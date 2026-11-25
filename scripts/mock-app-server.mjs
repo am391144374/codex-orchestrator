@@ -227,6 +227,34 @@ rl.on("line", (line) => {
     return;
   }
 
+  if (method === "thread/resume") {
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        thread: { id: params.threadId },
+        model: "gpt-6.2-sol",
+        modelProvider: "openai",
+        serviceTier: null,
+        disabledPluginIds: [],
+        cwd: "/Volumes/extend/code/lzfun/remdev",
+        runtimeWorkspaceRoots: [],
+        instructionSources: [],
+        approvalPolicy: "untrusted",
+        approvalsReviewer: "user",
+        sandbox: { type: "dangerFullAccess" },
+        activePermissionProfile: null,
+        reasoningEffort: "xhigh",
+        collaborationMode: null,
+        multiAgentMode: "explicitRequestOnly",
+        initialTurnsPage: null,
+        turnsBackwardsCursor: null,
+        itemsBackwardsCursor: null,
+      },
+    });
+    return;
+  }
+
   if (method === "thread/start") {
     const threadId = `thr_mock_${threadSeq++}`;
     send({

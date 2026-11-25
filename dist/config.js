@@ -165,6 +165,43 @@ export function isCodexEnabled(conversationId, workspacePaths = [], cwd) {
     }
     return config.defaultEnabled;
 }
+export function isProcessAlive(pid) {
+    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0)
+        return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (err) {
+        const code = err?.code;
+        // EPERM means the process exists but belongs to another user; ESRCH means it's dead.
+        return code === "EPERM";
+    }
+}
+export function cleanupDeadPendingInteractions() {
+    const state = loadState();
+    let removed = 0;
+    for (const conv of Object.values(state.conversations)) {
+        if (!Array.isArray(conv.pendingInteractions) || conv.pendingInteractions.length === 0)
+            continue;
+        const alive = conv.pendingInteractions.filter((item) => isProcessAlive(item.ownerPid));
+        const diff = conv.pendingInteractions.length - alive.length;
+        if (diff > 0) {
+            conv.pendingInteractions = alive;
+            conv.updatedAt = new Date().toISOString();
+            removed += diff;
+        }
+    }
+    if (removed > 0) {
+        try {
+            saveState(state);
+        }
+        catch {
+            // Ignore write failures in read-only contexts.
+        }
+    }
+    return removed;
+}
 export function isHighRiskCommand(command, patterns) {
     if (!command)
         return { highRisk: false };

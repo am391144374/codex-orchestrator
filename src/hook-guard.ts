@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import {
   isCodexEnabled,
   isPathWithinRoot,
+  isProcessAlive,
   loadConfig,
   loadState,
   resolveDataDir,
@@ -112,7 +113,9 @@ export function evaluateHook(stage: string, input: HookPayload): Record<string, 
     if (Number(input.invocationNum || 0) !== 0) return {};
     const state = loadState();
     const conv = conversationId ? state.conversations[conversationId] : undefined;
-    const pending = conv?.pendingInteractions || [];
+    const pending = (conv?.pendingInteractions || []).filter((item) =>
+      isProcessAlive(item.ownerPid)
+    );
     if (pending.length === 0) return {};
     const summaryList = pending
       .map((item) => `- ${item.interactionId} (${item.kind}): ${item.summary}`)

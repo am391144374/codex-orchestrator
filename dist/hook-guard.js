@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isCodexEnabled, isPathWithinRoot, loadConfig, loadState, resolveDataDir, } from "./config.js";
+import { isCodexEnabled, isPathWithinRoot, isProcessAlive, loadConfig, loadState, resolveDataDir, } from "./config.js";
 const WRITE_TOOLS = new Set([
     "write_file",
     "edit_file",
@@ -82,7 +82,7 @@ export function evaluateHook(stage, input) {
             return {};
         const state = loadState();
         const conv = conversationId ? state.conversations[conversationId] : undefined;
-        const pending = conv?.pendingInteractions || [];
+        const pending = (conv?.pendingInteractions || []).filter((item) => isProcessAlive(item.ownerPid));
         if (pending.length === 0)
             return {};
         const summaryList = pending
