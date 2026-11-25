@@ -1,0 +1,16 @@
+{
+  "name": "codex-orchestrator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Antigravity plugin bridging unified orchestration with persistent Codex app-server threads, role-based models, and interaction gating.",
+  "scripts": {
+    "generate-protocol": "codex app-server generate-ts --out src/protocol --experimental",
+    "build": "tsc",
+    "test": "node scripts/test-e2e.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2"
+  }
+}

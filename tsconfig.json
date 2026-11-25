@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "outDir": "dist",
+    "rootDir": "src",
+    "strict": true,
+    "types": ["node"],
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "declaration": false,
+    "sourceMap": false
+  },
+  "include": [
+    "src/config.ts",
+    "src/app-server-client.ts",
+    "src/mcp-server.ts",
+    "src/hook-guard.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist"
+  ]
+}

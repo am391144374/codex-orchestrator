@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "codex-orchestrator": {
+      "command": "/Users/liushijie/.nvm/versions/node/v22.19.0/bin/node",
+      "args": [
+        "/Users/liushijie/.gemini/config/plugins/codex-orchestrator/dist/mcp-server.js"
+      ],
+      "env": {
+        "CODEX_BIN": "/usr/local/bin/codex"
+      }
+    }
+  }
+}
