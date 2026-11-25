@@ -88,13 +88,13 @@ export const DEFAULT_CONFIG: OrchestratorConfig = {
   roles: {
     dev: {
       model: "gpt-6.2-sol",
-      reasoningEffort: "high",
+      reasoningEffort: "xhigh",
       sandbox: "danger-full-access",
       approvalPolicy: "untrusted",
     },
     review: {
       model: "gpt-6.2-astra",
-      reasoningEffort: "high",
+      reasoningEffort: "xhigh",
       sandbox: "read-only",
       approvalPolicy: "never",
     },
