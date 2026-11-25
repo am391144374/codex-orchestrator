@@ -293,6 +293,73 @@ rl.on("line", (line) => {
             availableDecisions: ["accept", "decline"],
           },
         });
+      } else if (text.includes("TRIGGER_SLOW_TURN")) {
+        setTimeout(() => {
+          send({
+            jsonrpc: "2.0",
+            method: "item/completed",
+            params: {
+              completedAtMs: Date.now(),
+              threadId: params.threadId,
+              turnId,
+              item: {
+                type: "agentMessage",
+                id: "msg_slow",
+                text: "SLOW_TURN_DONE",
+                moderation: null,
+                phase: "final_answer",
+                memoryCitation: null,
+                delivery: null,
+                questions: null,
+              },
+            },
+          });
+          send({
+            jsonrpc: "2.0",
+            method: "thread/tokenUsage/updated",
+            params: {
+              threadId: params.threadId,
+              turnId,
+              tokenUsage: {
+                last: {
+                  inputTokens: 1500,
+                  cachedInputTokens: 1200,
+                  cacheWriteInputTokens: 0,
+                  outputTokens: 60,
+                  reasoningOutputTokens: 0,
+                  totalTokens: 1560,
+                },
+                total: {
+                  inputTokens: 3700,
+                  cachedInputTokens: 2160,
+                  cacheWriteInputTokens: 0,
+                  outputTokens: 150,
+                  reasoningOutputTokens: 0,
+                  totalTokens: 3850,
+                },
+                modelContextWindow: 475000,
+              },
+            },
+          });
+          send({
+            jsonrpc: "2.0",
+            method: "turn/completed",
+            params: {
+              threadId: params.threadId,
+              turn: {
+                id: turnId,
+                rootTurnId: null,
+                items: [],
+                itemsView: "full",
+                status: "completed",
+                error: null,
+                startedAt: null,
+                completedAt: null,
+                durationMs: 1500,
+              },
+            },
+          });
+        }, 1500);
       } else if (text.includes("TRIGGER_USER_INPUT")) {
         send({
           jsonrpc: "2.0",

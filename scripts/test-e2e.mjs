@@ -286,7 +286,43 @@ async function runSuite2MockInteractions() {
     assert.equal(resumed2.finalMessage, "USER_SELECTED:方案 B");
     assert.equal(resumed2.usage.cacheHitRatePct, 80);
 
-    console.log("SUITE 2 (Mock Approvals & Plan Choice): PASS");
+    // 3. Verify timeout clamping (300 -> 90, default 60) + between-slice completion recovery
+    const { clampTurnTimeoutSec, DEFAULT_CONFIG } = await import(
+      path.join(pluginRoot, "dist", "config.js")
+    );
+    assert.equal(DEFAULT_CONFIG.defaultTurnTimeoutSec, 60);
+    assert.equal(clampTurnTimeoutSec(300, 60), 90);
+    assert.equal(clampTurnTimeoutSec(undefined, 60), 60);
+
+    const slowSlice = await mcp.callTool("codex_turn", {
+      conversation_id: "conv-mock",
+      role: "dev",
+      prompt: "TRIGGER_SLOW_TURN",
+      timeout_sec: 1,
+    });
+    assert.equal(slowSlice.status, "running");
+    assert.equal(slowSlice.effectiveTimeoutSec, 1);
+
+    // Wait until mock turn finishes BETWEEN slices (no active wait attached)
+    await new Promise((r) => setTimeout(r, 1000));
+
+    const waited = await mcp.callTool("codex_session", {
+      conversation_id: "conv-mock",
+      action: "wait",
+      role: "dev",
+      timeout_sec: 300,
+    });
+    assert.equal(waited.status, "completed");
+    assert.equal(waited.finalMessage, "SLOW_TURN_DONE");
+    assert.equal(waited.effectiveTimeoutSec, 90);
+
+    const statusAfterSlow = await mcp.callTool("codex_session", {
+      conversation_id: "conv-mock",
+      action: "status",
+    });
+    assert.equal(statusAfterSlow.roles.dev.turnCount, 3);
+
+    console.log("SUITE 2 (Mock Approvals, Plan Choice & Sliced Wait Recovery): PASS");
   } finally {
     mcp.close();
     rmSync(dataDir, { recursive: true, force: true });

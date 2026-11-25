@@ -79,11 +79,18 @@ export interface OrchestratorState {
   conversations: Record<string, ConversationState>;
 }
 
+export const MAX_TURN_SLICE_TIMEOUT_SEC = 90;
+
+export function clampTurnTimeoutSec(requested: number | undefined, fallback: number): number {
+  const raw = typeof requested === "number" && Number.isFinite(requested) ? requested : fallback;
+  return Math.min(MAX_TURN_SLICE_TIMEOUT_SEC, Math.max(1, Math.floor(raw)));
+}
+
 export const DEFAULT_CONFIG: OrchestratorConfig = {
   codexBin: "/usr/local/bin/codex",
   defaultEnabled: true,
   enabledWorkspaces: [],
-  defaultTurnTimeoutSec: 120,
+  defaultTurnTimeoutSec: 60,
   autoApproveNonHighRisk: true,
   roles: {
     dev: {

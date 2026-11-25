@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import readline from "node:readline";
-import { getOrCreateConversation, isHighRiskCommand, loadConfig, loadState, saveState, } from "./config.js";
+import { clampTurnTimeoutSec, getOrCreateConversation, isHighRiskCommand, loadConfig, loadState, saveState, } from "./config.js";
 function buildUsageSnapshot(notif) {
     const last = notif.tokenUsage.last;
     const inputTokens = Number(last.inputTokens || 0);
@@ -162,18 +162,23 @@ export class CodexAppServerClient {
             wake();
         }
     }
-    findTracker(threadId, turnId) {
+    findTracker(threadId, turnId, includeCompleted = false) {
         if (threadId && turnId) {
             const exact = this.activeTurns.get(`${threadId}:${turnId}`);
             if (exact)
                 return exact;
         }
         if (threadId) {
+            let completedFallback;
             for (const tracker of this.activeTurns.values()) {
-                if (tracker.threadId === threadId && !tracker.completed) {
+                if (tracker.threadId !== threadId)
+                    continue;
+                if (!tracker.completed)
                     return tracker;
-                }
+                if (includeCompleted)
+                    completedFallback = tracker;
             }
+            return completedFallback;
         }
         return undefined;
     }
@@ -230,6 +235,7 @@ export class CodexAppServerClient {
             tracker.completed = true;
             tracker.turnStatus = String(notif.turn?.status || "completed");
             tracker.turnError = notif.turn?.error ?? null;
+            this.persistTrackerOutcome(tracker);
             this.notifyWaiters(tracker);
         }
     }
@@ -479,6 +485,12 @@ export class CodexAppServerClient {
         return slot;
     }
     createTracker(conversationId, role, threadId, turnId) {
+        // Drop any older uncollected completed trackers for this thread when starting a new turn.
+        for (const [key, existing] of this.activeTurns.entries()) {
+            if (existing.threadId === threadId && existing.completed) {
+                this.activeTurns.delete(key);
+            }
+        }
         const tracker = {
             threadId,
             turnId,
@@ -491,6 +503,7 @@ export class CodexAppServerClient {
             compacted: false,
             tokenUsage: null,
             completed: false,
+            persisted: false,
             recentProgress: [],
             waiters: new Set(),
         };
@@ -504,32 +517,51 @@ export class CodexAppServerClient {
         }
         return undefined;
     }
-    persistTrackerOutcome(tracker, slot) {
+    persistTrackerOutcome(tracker, fallbackSlot) {
+        if (!tracker.completed || tracker.persisted)
+            return;
+        tracker.persisted = true;
         const state = loadState();
         const conv = getOrCreateConversation(state, tracker.conversationId);
-        const stored = conv.roles[tracker.role] || slot;
-        if (tracker.completed) {
-            stored.turnCount += 1;
-            if (tracker.compacted)
-                stored.compactedCount += 1;
-            if (tracker.tokenUsage) {
-                stored.lastUsage = tracker.tokenUsage;
-                stored.totalInputTokens += tracker.tokenUsage.inputTokens;
-                stored.totalCachedInputTokens += tracker.tokenUsage.cachedInputTokens;
-                stored.totalOutputTokens += tracker.tokenUsage.outputTokens;
-            }
-            this.activeTurns.delete(`${tracker.threadId}:${tracker.turnId}`);
+        const stored = conv.roles[tracker.role] || fallbackSlot;
+        if (!stored)
+            return;
+        stored.turnCount += 1;
+        if (tracker.compacted)
+            stored.compactedCount += 1;
+        if (tracker.tokenUsage) {
+            stored.lastUsage = tracker.tokenUsage;
+            stored.totalInputTokens += tracker.tokenUsage.inputTokens;
+            stored.totalCachedInputTokens += tracker.tokenUsage.cachedInputTokens;
+            stored.totalOutputTokens += tracker.tokenUsage.outputTokens;
         }
         stored.updatedAt = new Date().toISOString();
         conv.roles[tracker.role] = stored;
         conv.updatedAt = new Date().toISOString();
         saveState(state);
     }
+    summarizeTrackerOutputs(tracker) {
+        const dedupFiles = new Map();
+        for (const fc of tracker.fileChanges) {
+            dedupFiles.set(fc.path, fc);
+        }
+        const allFiles = Array.from(dedupFiles.values());
+        const fileChanges = allFiles.slice(-50);
+        const commandsRun = tracker.commands.slice(-15);
+        return {
+            fileChanges,
+            fileChangesTotal: allFiles.length,
+            commandsRun,
+            commandsRunTotal: tracker.commands.length,
+        };
+    }
     async waitForTurnSlice(tracker, slot, timeoutSec) {
-        const deadline = Date.now() + Math.max(1, timeoutSec) * 1000;
+        const effectiveTimeoutSec = clampTurnTimeoutSec(timeoutSec, loadConfig().defaultTurnTimeoutSec);
+        const deadline = Date.now() + effectiveTimeoutSec * 1000;
         while (true) {
             const pending = this.getPendingForThread(tracker.threadId);
             if (pending) {
+                const summary = this.summarizeTrackerOutputs(tracker);
                 return {
                     status: "awaiting_interaction",
                     conversationId: tracker.conversationId,
@@ -539,11 +571,14 @@ export class CodexAppServerClient {
                     model: slot.model,
                     reasoningEffort: slot.reasoningEffort,
                     finalMessage: tracker.agentMessages[tracker.agentMessages.length - 1] || "",
-                    fileChanges: tracker.fileChanges,
-                    commandsRun: tracker.commands,
+                    fileChanges: summary.fileChanges,
+                    fileChangesTotal: summary.fileChangesTotal,
+                    commandsRun: summary.commandsRun,
+                    commandsRunTotal: summary.commandsRunTotal,
                     autoApprovedCount: tracker.autoApprovedCount,
                     compacted: tracker.compacted,
                     usage: tracker.tokenUsage,
+                    effectiveTimeoutSec,
                     interaction: {
                         interactionId: pending.interactionId,
                         threadId: pending.threadId,
@@ -559,6 +594,8 @@ export class CodexAppServerClient {
             }
             if (tracker.completed) {
                 this.persistTrackerOutcome(tracker, slot);
+                this.activeTurns.delete(`${tracker.threadId}:${tracker.turnId}`);
+                const summary = this.summarizeTrackerOutputs(tracker);
                 const mappedStatus = tracker.turnStatus === "failed"
                     ? "failed"
                     : tracker.turnStatus === "interrupted"
@@ -573,16 +610,20 @@ export class CodexAppServerClient {
                     model: slot.model,
                     reasoningEffort: slot.reasoningEffort,
                     finalMessage: tracker.agentMessages[tracker.agentMessages.length - 1] || "",
-                    fileChanges: tracker.fileChanges,
-                    commandsRun: tracker.commands,
+                    fileChanges: summary.fileChanges,
+                    fileChangesTotal: summary.fileChangesTotal,
+                    commandsRun: summary.commandsRun,
+                    commandsRunTotal: summary.commandsRunTotal,
                     autoApprovedCount: tracker.autoApprovedCount,
                     compacted: tracker.compacted,
                     usage: tracker.tokenUsage,
+                    effectiveTimeoutSec,
                     error: tracker.turnError ?? undefined,
                 };
             }
             const remaining = deadline - Date.now();
             if (remaining <= 0) {
+                const summary = this.summarizeTrackerOutputs(tracker);
                 return {
                     status: "running",
                     conversationId: tracker.conversationId,
@@ -592,11 +633,14 @@ export class CodexAppServerClient {
                     model: slot.model,
                     reasoningEffort: slot.reasoningEffort,
                     finalMessage: tracker.agentMessages[tracker.agentMessages.length - 1] || "",
-                    fileChanges: tracker.fileChanges,
-                    commandsRun: tracker.commands,
+                    fileChanges: summary.fileChanges,
+                    fileChangesTotal: summary.fileChangesTotal,
+                    commandsRun: summary.commandsRun,
+                    commandsRunTotal: summary.commandsRunTotal,
                     autoApprovedCount: tracker.autoApprovedCount,
                     compacted: tracker.compacted,
                     usage: tracker.tokenUsage,
+                    effectiveTimeoutSec,
                     recentProgress: [...tracker.recentProgress],
                 };
             }
@@ -765,11 +809,11 @@ export class CodexAppServerClient {
         if (!slot) {
             throw new Error(`No active thread for role "${input.role}" in conversation ${input.conversationId}`);
         }
-        const tracker = this.findTracker(slot.threadId, null);
+        const tracker = this.findTracker(slot.threadId, null, input.action === "wait");
         if (!tracker) {
             throw new Error(`No in-flight turn found for role "${input.role}" (thread ${slot.threadId})`);
         }
-        if (input.action === "interrupt") {
+        if (input.action === "interrupt" && !tracker.completed) {
             const params = {
                 threadId: tracker.threadId,
                 turnId: tracker.turnId,

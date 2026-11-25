@@ -51,7 +51,10 @@ When Codex pauses mid-turn, `codex_turn` returns `status: "awaiting_interaction"
   - Safe non-high-risk commands are auto-approved by the bridge. Only high-risk commands (or extra permission requests) surface here.
   - Show the exact command/cwd/reason to the user and ask for confirmation, then call `codex_reply(interaction_id=..., response="accept")` (or `"acceptForSession"`, `"decline"`, `"cancel"`).
 - **`status === "running"` (long-running turn slice)**:
-  - Report brief `recentProgress` if helpful and call `codex_session(action="wait", role=...)` to continue waiting, or `codex_session(action="interrupt", role=...)` if the user asks to stop.
+  - Each wait slice defaults to `60s` and is hard-capped at `90s` by the bridge (never pass `timeout_sec > 90`, to stay well below Antigravity's 3m0s MCP tool deadline).
+  - Codex continues executing uninterrupted in the background when a slice returns `status: "running"`.
+  - Report brief `recentProgress` if helpful and call `codex_session(action="wait", role=...)` to collect the next slice or final result (for very heavy builds/compiles, you may optionally set a 30–60s `schedule` timer before calling `wait`). Even if Codex finishes between slices, the next `codex_session(action="wait")` returns the completed result immediately without losing state.
+  - Call `codex_session(action="interrupt", role=...)` only if the user asks to stop.
 
 ## 5. Discovering & Updating Models
 

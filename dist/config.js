@@ -1,11 +1,16 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+export const MAX_TURN_SLICE_TIMEOUT_SEC = 90;
+export function clampTurnTimeoutSec(requested, fallback) {
+    const raw = typeof requested === "number" && Number.isFinite(requested) ? requested : fallback;
+    return Math.min(MAX_TURN_SLICE_TIMEOUT_SEC, Math.max(1, Math.floor(raw)));
+}
 export const DEFAULT_CONFIG = {
     codexBin: "/usr/local/bin/codex",
     defaultEnabled: true,
     enabledWorkspaces: [],
-    defaultTurnTimeoutSec: 120,
+    defaultTurnTimeoutSec: 60,
     autoApproveNonHighRisk: true,
     roles: {
         dev: {

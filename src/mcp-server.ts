@@ -44,7 +44,8 @@ const TOOLS = [
         },
         timeout_sec: {
           type: "number",
-          description: "Wait timeout for this slice before returning status=running (default from config).",
+          description:
+            "Wait timeout for this slice before returning status=running (default: 60s, hard-capped at 90s to stay safely under host MCP 3m timeout).",
         },
       },
       required: ["prompt"],
@@ -67,7 +68,10 @@ const TOOLS = [
         commit_sha: { type: "string", description: "Required if target_type=commit." },
         instructions: { type: "string", description: "Required if target_type=custom." },
         cwd: { type: "string" },
-        timeout_sec: { type: "number" },
+        timeout_sec: {
+          type: "number",
+          description: "Wait slice timeout in seconds (default 60s, hard-capped at 90s).",
+        },
       },
       required: ["target_type"],
     },
@@ -85,7 +89,10 @@ const TOOLS = [
           description:
             "For approvals: 'accept' | 'acceptForSession' | 'decline' | 'cancel'. For user_input: { answers: { <questionId>: 'selected label' } }.",
         },
-        timeout_sec: { type: "number" },
+        timeout_sec: {
+          type: "number",
+          description: "Wait slice timeout in seconds (default 60s, hard-capped at 90s).",
+        },
       },
       required: ["interaction_id", "response"],
     },
@@ -107,7 +114,10 @@ const TOOLS = [
           description: "Target role for wait/interrupt/fork/reset (optional for reset to clear all).",
         },
         cwd: { type: "string", description: "Optional workspace path to record on enable." },
-        timeout_sec: { type: "number" },
+        timeout_sec: {
+          type: "number",
+          description: "Wait slice timeout in seconds for action=wait (default 60s, hard-capped at 90s).",
+        },
       },
       required: ["action"],
     },
