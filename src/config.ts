@@ -81,7 +81,7 @@ export interface OrchestratorState {
 
 export const DEFAULT_CONFIG: OrchestratorConfig = {
   codexBin: "/usr/local/bin/codex",
-  defaultEnabled: false,
+  defaultEnabled: true,
   enabledWorkspaces: [],
   defaultTurnTimeoutSec: 120,
   autoApproveNonHighRisk: true,

@@ -101,7 +101,29 @@ async function runSuite1Hooks() {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "codex-orch-hooks-"));
   const env = { CODEX_ORCHESTRATOR_DATA_DIR: dataDir };
   try {
-    // 1. Disabled by default: workspace write should pass through with empty stdout
+    // 1. Enabled by default: workspace write should be denied on fresh dataDir
+    const resDefaultEnabled = await runHook(
+      "pre-tool-use",
+      {
+        conversationId: "conv-1",
+        workspacePaths: ["/Volumes/extend/code/lzfun"],
+        toolCall: { name: "write_file", args: { Path: "/Volumes/extend/code/lzfun/foo.ts" } },
+      },
+      env
+    );
+    assert.equal(resDefaultEnabled.decision, "deny");
+
+    // 2. Disable conv-1 via MCP server and verify pass-through with empty stdout
+    const mcp = new McpClient(env);
+    await mcp.rpc("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "test", version: "1" }, capabilities: {} });
+    mcp.notify("notifications/initialized");
+    const disabled = await mcp.callTool("codex_session", {
+      conversation_id: "conv-1",
+      action: "disable",
+      cwd: "/Volumes/extend/code/lzfun",
+    });
+    assert.equal(disabled.enabled, false);
+
     const resDisabled = await runHookRaw(
       "pre-tool-use",
       {
@@ -115,10 +137,7 @@ async function runSuite1Hooks() {
     assert.equal(resDisabled.rawStderr, "");
     assert.deepEqual(resDisabled.parsed, {});
 
-    // 2. Enable conv-1 via MCP server
-    const mcp = new McpClient(env);
-    await mcp.rpc("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "test", version: "1" }, capabilities: {} });
-    mcp.notify("notifications/initialized");
+    // Re-enable conv-1 via MCP server
     const enabled = await mcp.callTool("codex_session", {
       conversation_id: "conv-1",
       action: "enable",

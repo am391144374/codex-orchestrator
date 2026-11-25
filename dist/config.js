@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 export const DEFAULT_CONFIG = {
     codexBin: "/usr/local/bin/codex",
-    defaultEnabled: false,
+    defaultEnabled: true,
     enabledWorkspaces: [],
     defaultTurnTimeoutSec: 120,
     autoApproveNonHighRisk: true,
