@@ -1,904 +1,2077 @@
-import { spawn } from "node:child_process";
-import readline from "node:readline";
-import { clampTurnTimeoutSec, getOrCreateConversation, isHighRiskCommand, loadConfig, loadState, saveState, } from "./config.js";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
+import { AppServerTransport, OrchestratorError, validProtocolId, validRpcId } from "./app-server-transport.js";
+import { canonicalWorkspace, clampTurnTimeoutSec, getOrCreateConversation, isHighRiskCommand, isProcessAlive, isRecord, loadConfig, ownValue, } from "./config.js";
+import { isPathWithinRoot, resolvePathWithMissingTail, samePath } from "./filesystem-path.js";
+import { JobStore, jobs, payloadHash, reserved, storageError, storedError } from "./job-store.js";
+const PRE_WAIT_MS = 45_000;
+const MAX_EARLY_BYTES = 1024 * 1024;
+const MAX_OUTPUT_CHARS = 120_000;
+const MAX_RESOLUTION_TOMBSTONES = 1024;
+const approvalDecisions = ["accept", "acceptForSession", "decline", "cancel"];
+const threadUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const threadUuidV7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const preExecutionRpcErrors = new Set([-32700, -32600, -32601, -32602]);
+const bindingConflicts = new Set(["THREAD_ALREADY_BOUND", "THREAD_BUSY", "WORKSPACE_BUSY", "WORKSPACE_MISMATCH"]);
+function requestKey(generation, threadId, id) {
+    return JSON.stringify([generation, threadIdentity(threadId), id]);
+}
+function checkWorkspace(cwd, conversation, slot) {
+    const canonical = canonicalWorkspace(cwd);
+    for (const bound of [conversation?.cwd, slot?.cwd]) {
+        if (bound && !samePath(canonicalWorkspace(bound), canonical)) {
+            throw new OrchestratorError("WORKSPACE_MISMATCH", "Requested workspace differs from the saved binding");
+        }
+    }
+    return canonical;
+}
+function pathsOverlap(a, b) {
+    return isPathWithinRoot(a, b) || isPathWithinRoot(b, a);
+}
+function threadIdentity(id) {
+    return id.trim() === id && threadUuid.test(id) ? id.toLowerCase() : id;
+}
+function sameThreadId(a, b) {
+    return validProtocolId(a) && validProtocolId(b) && threadIdentity(a) === threadIdentity(b);
+}
+function isStartableStatus(type) {
+    return type === "idle" || type === "notLoaded";
+}
+const sandboxModes = {
+    readOnly: "read-only", workspaceWrite: "workspace-write", dangerFullAccess: "danger-full-access",
+};
+function checkThread(response, threadId, cwd, role) {
+    if (!response?.thread || !threadId || !sameThreadId(response.thread.id, threadId)) {
+        throw new OrchestratorError("PROTOCOL_ERROR", "App Server returned a different thread ID");
+    }
+    if ([response.cwd, response.thread.cwd].some((path) => typeof path !== "string" || !samePath(canonicalWorkspace(path), cwd))) {
+        throw new OrchestratorError("WORKSPACE_MISMATCH", "App Server returned a different working directory");
+    }
+    if (response.model !== role.model || ownValue(sandboxModes, response.sandbox?.type) !== role.sandbox ||
+        response.approvalPolicy !== role.approvalPolicy ||
+        (role.reasoningEffort != null && response.reasoningEffort !== role.reasoningEffort)) {
+        throw new OrchestratorError("PROTOCOL_ERROR", "App Server thread settings differ from the role binding");
+    }
+}
+function forkFailure(createdThreadId, cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    const error = new OrchestratorError("PROTOCOL_ERROR", message, false, true);
+    return { status: "failed", createdThreadId, error: error.describe() };
+}
+class UnverifiedThreadError extends OrchestratorError {
+    workspaceScope;
+    threadId;
+    constructor(message, workspaceScope, threadId, code = "PROTOCOL_ERROR") {
+        super(code, message, false, true);
+        this.workspaceScope = workspaceScope;
+        this.threadId = threadId;
+    }
+}
+function unverifiedResume(error) {
+    if (error instanceof OrchestratorError && (error.definitelyUnsent || error.requires_reconcile ||
+        (error.rpcCode !== undefined && preExecutionRpcErrors.has(error.rpcCode))))
+        throw error;
+    throw new UnverifiedThreadError(error instanceof Error ? error.message : String(error));
+}
+function threadWorkspaces(response, requestedCwd, requestedSandbox, metadataOnly = false) {
+    const writable = requestedSandbox !== "read-only" || (!metadataOnly || !!response?.sandbox) && response?.sandbox?.type !== "readOnly";
+    const workspaces = new Set(requestedCwd === undefined ? [] : [requestedCwd]);
+    let complete = true;
+    const addPath = (cwd, verifyLocal = false) => {
+        if (typeof cwd !== "string" || cwd.includes("\0") || !path.isAbsolute(cwd)) {
+            complete = false;
+            return;
+        }
+        try {
+            workspaces.add(verifyLocal ? canonicalWorkspace(cwd) : resolvePathWithMissingTail(cwd));
+        }
+        catch {
+            complete = false;
+        }
+    };
+    const addRoots = (roots, verifyLocal = false) => {
+        if (!Array.isArray(roots)) {
+            complete = false;
+            return;
+        }
+        for (const root of roots)
+            addPath(root, verifyLocal);
+    };
+    addPath(response?.thread?.cwd);
+    if (!metadataOnly || response?.cwd !== undefined)
+        addPath(response?.cwd);
+    if (!metadataOnly || response?.runtimeWorkspaceRoots !== undefined)
+        addRoots(response?.runtimeWorkspaceRoots);
+    const sandbox = response?.sandbox;
+    if (isRecord(sandbox) && (sandbox.type === "workspaceWrite" || Object.hasOwn(sandbox, "writableRoots"))) {
+        addRoots(sandbox.writableRoots);
+    }
+    const environments = response?.thread?.environments;
+    if (environments != null) {
+        if (!Array.isArray(environments))
+            complete = false;
+        else
+            for (const environment of environments) {
+                // The selected environment's ID establishes whether its native paths are on this host.
+                if (!isRecord(environment) || environment.environmentId !== "local") {
+                    complete = false;
+                    continue;
+                }
+                addPath(environment.cwd, true);
+                addRoots(environment.runtimeWorkspaceRoots, true);
+            }
+    }
+    return { writableCwds: writable ? [...workspaces] : [], complete };
+}
+function mergeWorkspaces(...scopes) {
+    return [...new Set(scopes.flatMap((scope) => scope ?? []))];
+}
+function workspacesOverlap(a, b) {
+    try {
+        return a.some((cwd) => b.some((other) => pathsOverlap(cwd, other)));
+    }
+    catch {
+        return true;
+    }
+}
+function resumeSettings(slot, cwd) {
+    return {
+        cwd, model: slot.model, sandbox: slot.sandbox, approvalPolicy: slot.approvalPolicy,
+        config: slot.reasoningEffort ? { model_reasoning_effort: slot.reasoningEffort } : undefined,
+        excludeTurns: true,
+    };
+}
+function terminal(status) {
+    return status === "completed" || status === "failed" || status === "interrupted";
+}
+function routeKey(generation, threadId, turnId) {
+    return JSON.stringify([generation, threadIdentity(threadId), turnId]);
+}
+function turnEvent(message) {
+    const params = message.params;
+    const turnId = message.method === "turn/completed" || message.method === "turn/started" ? params?.turn?.id : params?.turnId;
+    if (!validProtocolId(params?.threadId) || !validProtocolId(turnId))
+        return;
+    return { threadId: params.threadId, turnId, message };
+}
 function buildUsageSnapshot(notif) {
     const last = notif.tokenUsage.last;
-    const inputTokens = Number(last.inputTokens || 0);
-    const cachedInputTokens = Number(last.cachedInputTokens || 0);
-    const cacheHitRatePct = inputTokens > 0 ? Math.round((cachedInputTokens / inputTokens) * 1000) / 10 : 0;
+    const counts = [last.inputTokens, last.cachedInputTokens, last.cacheWriteInputTokens, last.outputTokens,
+        last.reasoningOutputTokens, last.totalTokens, notif.tokenUsage.modelContextWindow];
+    if (counts.some((count) => count != null && (!Number.isFinite(count) || count < 0)))
+        return;
+    const inputTokens = last.inputTokens ?? 0;
+    const cachedInputTokens = last.cachedInputTokens ?? 0;
     return {
-        inputTokens,
-        cachedInputTokens,
-        cacheWriteInputTokens: Number(last.cacheWriteInputTokens || 0),
-        outputTokens: Number(last.outputTokens || 0),
-        reasoningOutputTokens: Number(last.reasoningOutputTokens || 0),
-        totalTokens: Number(last.totalTokens || 0),
-        cacheHitRatePct,
+        inputTokens, cachedInputTokens,
+        cacheWriteInputTokens: last.cacheWriteInputTokens ?? 0,
+        outputTokens: last.outputTokens ?? 0,
+        reasoningOutputTokens: last.reasoningOutputTokens ?? 0,
+        totalTokens: last.totalTokens ?? 0,
+        cacheHitRatePct: inputTokens > 0 ? Math.round(cachedInputTokens / inputTokens * 1000) / 10 : 0,
         modelContextWindow: notif.tokenUsage.modelContextWindow ?? null,
     };
 }
+function roleSlot(role, details) {
+    return {
+        ...details, role, bindingRevision: randomUUID(), reasoningEffort: details.reasoningEffort ?? null,
+        turnCount: 0, compactedCount: 0, lastUsage: null, totalInputTokens: 0,
+        totalCachedInputTokens: 0, totalOutputTokens: 0, updatedAt: new Date().toISOString(),
+    };
+}
+function busy(job, code = "THREAD_BUSY") {
+    return new OrchestratorError(code, "Resource is reserved by job " + job.jobId, false, job.phase === "unknown", job.jobId);
+}
+function resultView(job, slot, tracker) {
+    return {
+        job_id: job.jobId,
+        status: tracker?.cancelling || job.phase === "cancelling" ? "cancelling" : "running",
+        conversationId: job.conversationId,
+        role: job.role,
+        threadId: job.threadId ?? "",
+        turnId: job.turnId ?? "",
+        model: slot?.model ?? "",
+        reasoningEffort: slot?.reasoningEffort ?? null,
+        finalMessage: tracker?.finalMessage || tracker?.reviewText || "",
+        ...(job.kind === "review" && { reviewText: tracker?.reviewText ?? "" }),
+        fileChanges: tracker ? [...tracker.files.values()].slice(-50) : [],
+        fileChangesTotal: tracker?.files.size ?? 0,
+        commandsRun: tracker?.commands.slice() ?? [],
+        commandsRunTotal: tracker?.commandsTotal ?? 0,
+        autoApprovedCount: tracker?.autoApprovedCount ?? 0,
+        compacted: tracker?.compacted ?? false,
+        usage: tracker?.usage ?? null,
+    };
+}
 export class CodexAppServerClient {
-    child = null;
-    startPromise = null;
-    nextRpcId = 1;
-    nextInteractionSeq = 1;
-    pendingRpc = new Map();
-    loadedThreads = new Set();
-    threadToContext = new Map();
-    activeTurns = new Map();
-    pendingInteractions = new Map();
-    spawnChild(config) {
-        const cmd = process.env.CODEX_APP_SERVER_CMD || config.codexBin || "/usr/local/bin/codex";
-        let args = ["app-server", "--listen", "stdio://"];
-        if (process.env.CODEX_APP_SERVER_ARGS) {
-            try {
-                const parsed = JSON.parse(process.env.CODEX_APP_SERVER_ARGS);
-                if (Array.isArray(parsed))
-                    args = parsed.map(String);
-            }
-            catch {
-                // Fallback to default args
-            }
-        }
-        return spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"] });
-    }
-    async ensureStarted() {
-        if (this.child && !this.child.killed && this.startPromise) {
-            return this.startPromise;
-        }
+    store = new JobStore();
+    generation = 0;
+    transport;
+    startup;
+    loadedThreads = new Map();
+    stopping = false;
+    dispatches = new Set();
+    stateWrites = new Set();
+    pendingDispatches = new Map();
+    jobFailures = new Map();
+    trackers = new Map();
+    routes = new Map();
+    retiredTurns = new Set();
+    interactions = new Map();
+    projections = new Map();
+    steerSettlements = new Map();
+    bindingRecoveries = new Map();
+    bindingCalls = new Map();
+    resolvedRequests = new Set();
+    unsupportedSteerGeneration;
+    async ensureStarted(deadline = performance.now() + PRE_WAIT_MS) {
+        if (this.stopping)
+            throw new OrchestratorError("TRANSPORT_LOST", "MCP server is shutting down", true);
+        if (this.startup)
+            return this.startup;
         const config = loadConfig();
-        this.startPromise = (async () => {
-            const child = this.spawnChild(config);
-            this.child = child;
-            this.loadedThreads.clear();
-            child.stderr.on("data", (chunk) => {
-                const text = chunk.toString("utf8").trim();
-                if (text) {
-                    process.stderr.write(`[codex-app-server] ${text}\n`);
-                }
-            });
-            child.on("exit", (code, signal) => {
-                process.stderr.write(`[codex-app-server] exited code=${code} signal=${signal}\n`);
-                const err = new Error(`codex app-server exited (code=${code}, signal=${signal})`);
-                for (const call of this.pendingRpc.values()) {
-                    call.reject(err);
-                }
-                this.pendingRpc.clear();
-                this.loadedThreads.clear();
-                this.child = null;
-                this.startPromise = null;
-                for (const tracker of this.activeTurns.values()) {
-                    if (!tracker.completed) {
-                        tracker.completed = true;
-                        tracker.turnStatus = "failed";
-                        tracker.turnError = { message: err.message };
-                        this.notifyWaiters(tracker);
-                    }
-                }
-            });
-            const rl = readline.createInterface({ input: child.stdout });
-            rl.on("line", (line) => this.handleLine(line));
-            await this.sendRpc("initialize", {
-                clientInfo: { name: "codex-orchestrator", version: "0.1.0" },
-                capabilities: { experimentalApi: true },
-            });
-            this.sendNotify("initialized", {});
-        })();
-        return this.startPromise;
+        const generation = ++this.generation;
+        let transport;
+        try {
+            transport = new AppServerTransport(generation, config, (message) => this.handleMessage(transport, message), (error) => this.connectionLost(generation, error));
+        }
+        catch (error) {
+            throw new OrchestratorError("APP_SERVER_START_FAILED", String(error), true);
+        }
+        this.transport = transport;
+        this.startup = transport.initialize(deadline).then(() => transport).catch((error) => {
+            transport.close(error);
+            throw error;
+        });
+        return this.startup;
     }
     async shutdown() {
-        if (this.child && !this.child.killed) {
-            this.child.kill();
-        }
-        this.child = null;
-        this.startPromise = null;
+        this.stopping = true;
+        // Claims and projections may be in flight as the host closes its input.
+        await Promise.allSettled(this.stateWrites);
+        await Promise.allSettled([...this.trackers.keys()].map((id) => this.recoverJob(id)));
+        await this.transport?.close();
+        await Promise.allSettled(this.dispatches);
+        await Promise.allSettled(this.stateWrites);
+        await this.flushRecovery();
     }
-    writeMessage(payload) {
-        if (!this.child || this.child.killed) {
-            throw new Error("codex app-server process is not running");
+    async flushRecovery(conversationId) {
+        this.store.flushPendingLockReleases();
+        const pending = new Set();
+        const add = (job) => {
+            if (conversationId === undefined || job.conversationId === conversationId)
+                pending.add(job.jobId);
+        };
+        for (const { job } of this.jobFailures.values())
+            add(job);
+        for (const { job } of this.steerSettlements.values())
+            add(job);
+        for (const tracker of this.trackers.values()) {
+            if (tracker.terminalResult || tracker.interruptRejected)
+                add(tracker.job);
         }
-        this.child.stdin.write(JSON.stringify(payload) + "\n");
+        for (const [entry, projection] of this.projections) {
+            if (projection.error && !entry.claim)
+                add(entry.tracker.job);
+        }
+        const recoveries = await Promise.allSettled([
+            this.flushBindings(conversationId), ...[...pending].map((id) => this.recoverJob(id, false)),
+        ]);
+        this.store.flushPendingLockReleases();
+        const failed = recoveries.find((outcome) => outcome.status === "rejected");
+        if (failed?.status === "rejected")
+            throw failed.reason;
     }
-    sendRpc(method, params) {
-        const id = this.nextRpcId++;
-        return new Promise((resolve, reject) => {
-            this.pendingRpc.set(id, {
-                resolve: (value) => resolve(value),
-                reject,
-            });
-            try {
-                this.writeMessage({ jsonrpc: "2.0", id, method, params });
+    connectionLost(generation, cause) {
+        if (this.transport?.generation !== generation)
+            return;
+        this.transport = undefined;
+        this.startup = undefined;
+        this.loadedThreads.clear();
+        this.pendingDispatches.clear();
+        this.retiredTurns.clear();
+        this.resolvedRequests.clear();
+        const lost = [...this.trackers.values()].filter((tracker) => tracker.transport.generation === generation && !tracker.sealed);
+        for (const tracker of lost) {
+            tracker.sealed = true;
+            this.dropInteractions(tracker);
+            this.routes.delete(routeKey(generation, tracker.slot.threadId, tracker.turnId));
+            const failure = { job: tracker.job, error: this.dispatchUnknown(tracker.job.jobId, cause.message), lostTracker: tracker };
+            this.jobFailures.set(tracker.job.jobId, failure);
+            void this.persistJobFailure(failure).catch(() => { });
+        }
+    }
+    trackWrite(write) {
+        this.stateWrites.add(write);
+        const finished = () => { this.stateWrites.delete(write); };
+        void write.then(finished, finished);
+        return write;
+    }
+    currentAttempt(state, job) {
+        const current = ownValue(jobs(state), job.jobId);
+        if (current?.owner.instanceId === job.owner.instanceId && current.acceptedSeq === job.acceptedSeq &&
+            current.attemptId === job.attemptId)
+            return current;
+    }
+    dispatchUnknown(jobId, message) {
+        return new OrchestratorError("DISPATCH_UNKNOWN", message, false, true, jobId);
+    }
+    handleMessage(transport, message) {
+        if (transport !== this.transport || (message.id !== undefined && !validRpcId(message.id)))
+            return;
+        if (message.method === "serverRequest/resolved") {
+            const params = message.params;
+            if (message.id === undefined && isRecord(params) && validProtocolId(params.threadId) && validRpcId(params.requestId)) {
+                this.resolveInteraction(requestKey(transport.generation, params.threadId, params.requestId));
             }
-            catch (err) {
-                this.pendingRpc.delete(id);
-                reject(err instanceof Error ? err : new Error(String(err)));
+            return;
+        }
+        const event = turnEvent(message);
+        if (event) {
+            const key = routeKey(transport.generation, event.threadId, event.turnId);
+            const tracker = this.routes.get(key);
+            if (tracker) {
+                this.applyEvent(tracker, event);
+                return;
             }
+            const pending = this.pendingDispatches.get(routeKey(transport.generation, event.threadId));
+            if (pending && !this.retiredTurns.has(key)) {
+                this.bufferEvent(pending, event);
+                return;
+            }
+        }
+        if (validRpcId(message.id))
+            this.rejectRequest(transport, message.id);
+    }
+    bufferEvent(pending, event) {
+        if (pending.failure)
+            return;
+        const limit = Number(process.env.CODEX_ORCHESTRATOR_EARLY_EVENT_LIMIT) || 256;
+        pending.bytes += Buffer.byteLength(JSON.stringify(event.message));
+        if (pending.events.length >= Math.max(1, limit) || pending.bytes > MAX_EARLY_BYTES || performance.now() >= pending.deadline) {
+            pending.failure = new OrchestratorError("EVENT_BUFFER_OVERFLOW", "Early turn event buffer limit exceeded", false, true, pending.jobId);
+            return;
+        }
+        if (event.message.method === "turn/started") {
+            if (pending.startedTurnId && pending.startedTurnId !== event.turnId) {
+                pending.failure = this.dispatchUnknown(pending.jobId, "Conflicting early turn/started IDs");
+                return;
+            }
+            pending.startedTurnId = event.turnId;
+        }
+        pending.events.push(event);
+    }
+    applyEvent(tracker, event) {
+        if (tracker.sealed)
+            return;
+        const { message } = event;
+        if (message.id !== undefined) {
+            this.handleServerRequest(tracker, message);
+            return;
+        }
+        switch (message.method) {
+            case "item/started": {
+                const item = message.params.item;
+                if (tracker.job.kind === "review" && item?.type === "enteredReviewMode") {
+                    this.progress(tracker, "Native review started");
+                }
+                break;
+            }
+            case "item/completed":
+                this.recordItem(tracker, message.params.item);
+                break;
+            case "thread/tokenUsage/updated": {
+                const notification = message.params;
+                if (!notification.tokenUsage?.last)
+                    throw new Error("Invalid token usage event");
+                const usage = buildUsageSnapshot(notification);
+                if (usage)
+                    tracker.usage = usage;
+                break;
+            }
+            case "thread/compacted":
+                tracker.compacted = true;
+                break;
+            case "turn/completed":
+                this.acceptTerminal(tracker, message.params.turn);
+                break;
+        }
+    }
+    recordItem(tracker, item) {
+        if (!item || !validProtocolId(item.id))
+            return;
+        if (item.type === "exitedReviewMode" && tracker.job.kind === "review" &&
+            typeof item.review === "string" && item.review.trim()) {
+            tracker.reviewText = item.review.slice(0, MAX_OUTPUT_CHARS);
+        }
+        if (tracker.seenItems.has(item.id))
+            return;
+        tracker.seenItems.add(item.id);
+        switch (item.type) {
+            case "agentMessage":
+                if (typeof item.text === "string" && item.text)
+                    tracker.finalMessage = item.text.slice(0, MAX_OUTPUT_CHARS);
+                break;
+            case "fileChange":
+                for (const ch of item.changes ?? [])
+                    tracker.files.set(ch.path, { path: ch.path, kind: ch.kind });
+                this.progress(tracker, "fileChange (" + (item.changes?.length ?? 0) + " files)");
+                break;
+            case "commandExecution":
+                tracker.commandsTotal++;
+                tracker.commands.push({ command: item.command.slice(0, 4000), exitCode: item.exitCode ?? null, status: item.status });
+                if (tracker.commands.length > 15)
+                    tracker.commands.shift();
+                this.progress(tracker, "cmd[" + item.status + "]: " + item.command);
+                break;
+            case "collabAgentToolCall":
+                this.progress(tracker, "collaboration " + item.tool + " (" + item.status + ")");
+                break;
+            case "contextCompaction":
+                tracker.compacted = true;
+                break;
+        }
+    }
+    progress(tracker, message) {
+        tracker.progress.push(message.slice(0, 500));
+        if (tracker.progress.length > 15)
+            tracker.progress.shift();
+    }
+    acceptTerminal(tracker, turn) {
+        if (!turn || turn.id !== tracker.turnId || !terminal(turn.status) || tracker.sealed)
+            return;
+        for (const item of turn.items ?? [])
+            this.recordItem(tracker, item);
+        tracker.sealed = true;
+        this.dropInteractions(tracker);
+        const key = routeKey(tracker.transport.generation, tracker.slot.threadId, tracker.turnId);
+        this.routes.delete(key);
+        if (this.transport === tracker.transport) {
+            this.retiredTurns.add(key);
+            if (this.retiredTurns.size > 1024)
+                this.retiredTurns.delete(this.retiredTurns.values().next().value);
+        }
+        const result = {
+            ...resultView(tracker.job, tracker.slot, tracker), status: turn.status, error: turn.error ?? undefined,
+        };
+        if (tracker.job.kind === "review" && turn.status === "completed" && !result.reviewText) {
+            result.reviewEvidenceGap = "The review completed without an exitedReviewMode review result";
+        }
+        tracker.terminalResult = result;
+        void this.settleTerminal(tracker, result);
+    }
+    settleTerminal(tracker, result) {
+        if (tracker.settlement)
+            return tracker.settlement;
+        const write = this.store.mutate((state) => {
+            const job = this.currentAttempt(state, tracker.job);
+            if (!job || !sameThreadId(job.threadId, tracker.slot.threadId) || job.generation !== tracker.transport.generation ||
+                (job.phase !== "starting" && job.turnId !== tracker.turnId)) {
+                throw new Error("Job changed before terminal settlement");
+            }
+            if (job.phase === "terminal") {
+                this.store.syncDir(); // Rename visibility does not acknowledge durability.
+                return false;
+            }
+            if (!["starting", "running", "cancelling"].includes(job.phase))
+                throw new Error("Job phase changed before terminal settlement");
+            job.turnId = tracker.turnId;
+            job.phase = "terminal";
+            job.result = result;
+            this.cleanProjection(state, job);
+            const conversation = ownValue(state.conversations, job.conversationId);
+            const slot = ownValue(conversation?.roles, job.role);
+            if (!conversation || !slot || !sameThreadId(slot.threadId, job.threadId))
+                return true;
+            slot.turnCount++;
+            if (result.compacted)
+                slot.compactedCount++;
+            if (result.usage) {
+                slot.lastUsage = result.usage;
+                slot.totalInputTokens += result.usage.inputTokens;
+                slot.totalCachedInputTokens += result.usage.cachedInputTokens;
+                slot.totalOutputTokens += result.usage.outputTokens;
+            }
+            slot.updatedAt = conversation.updatedAt = new Date().toISOString();
+            return true;
+        }, Boolean).then(() => {
+            tracker.storageFailure = undefined;
+            this.trackers.delete(tracker.job.jobId);
+        }).catch((error) => {
+            tracker.storageFailure = storageError(error, tracker.job.jobId);
+        }).finally(() => {
+            tracker.settlement = undefined;
+            this.wakeWaiters(tracker);
         });
+        tracker.settlement = this.trackWrite(write);
+        return write;
     }
-    sendNotify(method, params) {
-        this.writeMessage({ jsonrpc: "2.0", method, params });
+    wakeWaiters(tracker) {
+        for (const wake of tracker.waiters)
+            wake();
     }
-    sendResponse(id, result) {
-        this.writeMessage({ jsonrpc: "2.0", id, result });
-    }
-    handleLine(line) {
-        const trimmed = line.trim();
-        if (!trimmed)
-            return;
-        let msg;
-        try {
-            msg = JSON.parse(trimmed);
+    cleanProjection(state, job) {
+        const conv = ownValue(state.conversations, job.conversationId);
+        if (conv && job.turnId) {
+            conv.pendingInteractions = (conv.pendingInteractions ?? []).filter((item) => !sameThreadId(item.threadId, job.threadId) || item.turnId !== job.turnId);
         }
-        catch {
-            process.stderr.write(`[codex-orchestrator] non-JSON stdout from app-server: ${trimmed}\n`);
-            return;
+    }
+    dropInteractions(tracker) {
+        for (const [id, interaction] of this.interactions) {
+            if (interaction.tracker === tracker)
+                this.interactions.delete(id);
         }
-        const hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg.id !== undefined;
-        const hasMethod = typeof msg.method === "string";
-        if (hasId && !hasMethod) {
-            const id = msg.id;
-            const pending = this.pendingRpc.get(id);
-            if (pending) {
-                this.pendingRpc.delete(id);
-                if (msg.error) {
-                    pending.reject(new Error(JSON.stringify(msg.error)));
+        for (const entry of this.projections.keys()) {
+            if (entry.tracker === tracker)
+                this.projections.delete(entry);
+        }
+    }
+    rejectRequest(transport, id) {
+        void transport.send({ id, error: { code: -32601, message: "Unsupported or unbound App Server request" } }).catch(() => { });
+    }
+    resolveInteraction(key) {
+        if (this.resolvedRequests.has(key))
+            return;
+        this.resolvedRequests.add(key);
+        if (this.resolvedRequests.size > MAX_RESOLUTION_TOMBSTONES) {
+            const oldest = this.resolvedRequests.values().next().value;
+            if (oldest !== undefined)
+                this.resolvedRequests.delete(oldest);
+        }
+        const entry = this.interactions.get(key);
+        if (!entry)
+            return;
+        this.interactions.delete(key);
+        void this.queueProjection(key, entry, false).catch(() => { });
+    }
+    removeInteractionProjection(entry) {
+        return this.store.mutate((state) => {
+            const conv = ownValue(state.conversations, entry.tracker.job.conversationId);
+            if (!conv)
+                return false;
+            const pending = conv.pendingInteractions.filter((item) => item.interactionId !== entry.summary.interactionId);
+            if (pending.length === conv.pendingInteractions.length) {
+                this.store.syncDir();
+                return false;
+            }
+            conv.pendingInteractions = pending;
+            conv.updatedAt = new Date().toISOString();
+            return true;
+        }, Boolean).then(() => { });
+    }
+    handleServerRequest(tracker, { id, method, params }) {
+        if (id === undefined || !method)
+            return;
+        const key = requestKey(tracker.transport.generation, tracker.slot.threadId, id);
+        if (this.resolvedRequests.has(key) || this.interactions.has(key))
+            return;
+        const approvalConfig = () => {
+            try {
+                return loadConfig();
+            }
+            catch {
+                return undefined;
+            } // Leave the decision to the user during a storage outage.
+        };
+        const park = (kind, label, payload, autoAccept = false) => this.parkInteraction(key, tracker, id, kind, label, payload, autoAccept);
+        switch (method) {
+            case "item/commandExecution/requestApproval": {
+                const config = approvalConfig();
+                const info = params;
+                const risk = isHighRiskCommand(info.command, config?.highRiskCommandPatterns ?? []);
+                const availableDecisions = info.availableDecisions ?? approvalDecisions;
+                const autoAccept = !!config?.autoApproveNonHighRisk && typeof info.command === "string" && !!info.command.trim() &&
+                    !info.additionalPermissions && !info.networkApprovalContext && !risk.highRisk && info.kind !== "humanCommand" &&
+                    availableDecisions.includes("accept");
+                park("command_approval", "Command approval required: " + (info.command || "(unknown)"), {
+                    command: info.command, cwd: info.cwd, reason: info.reason, kind: info.kind, highRiskMatched: risk.matchedPattern,
+                    availableDecisions, additionalPermissions: info.additionalPermissions,
+                    networkApprovalContext: info.networkApprovalContext,
+                }, autoAccept);
+                break;
+            }
+            case "item/fileChange/requestApproval": {
+                const info = params;
+                park("file_approval", "File change approval required", info, !!approvalConfig()?.autoApproveNonHighRisk && !info.grantRoot);
+                break;
+            }
+            case "item/tool/requestUserInput": {
+                const info = params;
+                if (!Array.isArray(info.questions))
+                    throw new Error("Invalid user input request");
+                park("user_input", "Codex asks user input: " + info.questions.map((q) => q.header || q.question).join(", "), info);
+                break;
+            }
+            case "item/permissions/requestApproval":
+                park("permissions_approval", "Extra permissions requested", params);
+                break;
+            case "mcpServer/elicitation/request":
+                park("elicitation", "MCP elicitation from " + params.serverName, params);
+                break;
+            default:
+                this.rejectRequest(tracker.transport, id);
+        }
+    }
+    parkInteraction(key, tracker, rpcId, kind, label, payload, autoAccept) {
+        const summary = {
+            interactionId: "int_" + randomUUID(), threadId: tracker.slot.threadId, turnId: tracker.turnId,
+            role: tracker.job.role, kind, summary: label, payload, ownerPid: process.pid,
+            ownerInstanceId: this.store.owner.instanceId, generation: tracker.transport.generation,
+            jobId: tracker.job.jobId, createdAt: new Date().toISOString(),
+        };
+        const entry = { rpcId, tracker, summary, ready: false };
+        this.interactions.set(key, entry);
+        if (autoAccept && !tracker.cancelling) {
+            const active = () => this.interactions.get(key) === entry && !tracker.sealed && !tracker.cancelling;
+            const write = tracker.transport.send({ id: rpcId, result: { decision: "accept" } }, undefined, active).then(() => {
+                tracker.autoApprovedCount++;
+                this.progress(tracker, "Automatically approved " + kind);
+            }).catch(async (error) => {
+                if (this.interactions.get(key) !== entry || tracker.sealed)
+                    return;
+                if (error instanceof OrchestratorError && !error.requires_reconcile) {
+                    this.progress(tracker, "Automatic approval was not sent; manual approval requested");
+                    await this.queueProjection(key, entry, true);
                 }
                 else {
-                    pending.resolve(msg.result);
+                    this.progress(tracker, "Automatic approval delivery is uncertain");
                 }
-            }
+            });
+            void this.trackWrite(write).catch(() => { });
             return;
         }
-        if (hasId && hasMethod) {
-            this.handleServerRequest(msg.id, msg.method, msg.params);
-            return;
-        }
-        if (hasMethod) {
-            this.handleNotification(msg.method, msg.params);
-        }
+        void this.queueProjection(key, entry, true).catch(() => { });
     }
-    notifyWaiters(tracker) {
-        for (const wake of tracker.waiters) {
-            wake();
-        }
+    queueProjection(key, entry, show, claim) {
+        const projection = { key, show, claim };
+        this.projections.set(entry, projection);
+        return this.persistProjection(entry, projection);
     }
-    findTracker(threadId, turnId, includeCompleted = false) {
-        if (threadId && turnId) {
-            const exact = this.activeTurns.get(`${threadId}:${turnId}`);
-            if (exact)
-                return exact;
-        }
-        if (threadId) {
-            let completedFallback;
-            for (const tracker of this.activeTurns.values()) {
-                if (tracker.threadId !== threadId)
-                    continue;
-                if (!tracker.completed)
-                    return tracker;
-                if (includeCompleted)
-                    completedFallback = tracker;
+    persistProjection(entry, projection) {
+        if (projection.write)
+            return projection.write;
+        const { tracker, summary } = entry;
+        const current = () => this.projections.get(entry) === projection && !tracker.sealed && tracker.transport === this.transport;
+        const live = () => current() && this.interactions.get(projection.key) === entry &&
+            (!entry.claim || entry.claim === projection.claim);
+        const write = this.store.mutate((state) => {
+            if (!current() || (projection.show && !live()))
+                return false;
+            const job = this.currentAttempt(state, tracker.job);
+            const conversation = ownValue(state.conversations, tracker.job.conversationId);
+            if (!conversation || job?.turnId !== tracker.turnId)
+                return false;
+            const index = conversation.pendingInteractions.findIndex((item) => item.interactionId === summary.interactionId);
+            if ((index >= 0) === projection.show) {
+                this.store.syncDir();
+                return false;
             }
-            return completedFallback;
-        }
-        return undefined;
-    }
-    handleNotification(method, params) {
-        if (method === "item/completed") {
-            const notif = params;
-            const tracker = this.findTracker(notif.threadId, notif.turnId);
-            if (!tracker)
+            if (projection.show) {
+                // Keep requests answerable if an interrupt is rejected, without showing them while cancelling.
+                if (job.phase === "cancelling")
+                    entry.ready = true;
+                if (job.phase !== "running")
+                    return false;
+                conversation.pendingInteractions.push(summary);
+            }
+            else {
+                conversation.pendingInteractions.splice(index, 1);
+            }
+            conversation.updatedAt = new Date().toISOString();
+            return true;
+        }, Boolean).then(() => {
+            if (live() && projection.show)
+                entry.ready = true;
+            if (this.projections.get(entry) === projection)
+                this.projections.delete(entry);
+        }).catch((error) => {
+            if (!current())
                 return;
-            const item = notif.item;
-            if (item.type === "agentMessage" && item.text) {
-                tracker.agentMessages.push(item.text);
-            }
-            else if (item.type === "fileChange") {
-                for (const ch of item.changes || []) {
-                    tracker.fileChanges.push({ path: ch.path, kind: ch.kind });
-                }
-                tracker.recentProgress.push(`fileChange (${(item.changes || []).length} files)`);
-            }
-            else if (item.type === "commandExecution") {
-                tracker.commands.push({
-                    command: item.command,
-                    exitCode: item.exitCode ?? null,
-                    status: String(item.status),
-                });
-                tracker.recentProgress.push(`cmd[${item.status}]: ${item.command}`);
-            }
-            if (tracker.recentProgress.length > 15) {
-                tracker.recentProgress.shift();
-            }
-            return;
-        }
-        if (method === "thread/tokenUsage/updated") {
-            const notif = params;
-            const tracker = this.findTracker(notif.threadId, notif.turnId);
-            if (tracker) {
-                tracker.tokenUsage = buildUsageSnapshot(notif);
-            }
-            return;
-        }
-        if (method === "thread/compacted") {
-            const notif = params;
-            const tracker = this.findTracker(notif.threadId, notif.turnId);
-            if (tracker) {
-                tracker.compacted = true;
-            }
-            return;
-        }
-        if (method === "turn/completed") {
-            const notif = params;
-            const tracker = this.findTracker(notif.threadId, notif.turn?.id);
-            if (!tracker)
-                return;
-            tracker.completed = true;
-            tracker.turnStatus = String(notif.turn?.status || "completed");
-            tracker.turnError = notif.turn?.error ?? null;
-            this.persistTrackerOutcome(tracker);
-            this.notifyWaiters(tracker);
-        }
-    }
-    handleServerRequest(rpcId, method, params) {
-        const config = loadConfig();
-        if (method === "item/commandExecution/requestApproval") {
-            const p = params;
-            const risk = isHighRiskCommand(p.command, config.highRiskCommandPatterns);
-            if (config.autoApproveNonHighRisk && !risk.highRisk && p.kind !== "humanCommand") {
-                this.sendResponse(rpcId, { decision: "accept" });
-                const tracker = this.findTracker(p.threadId, p.turnId);
-                if (tracker) {
-                    tracker.autoApprovedCount += 1;
-                    tracker.recentProgress.push(`auto-approved cmd: ${p.command || "(unknown)"}`);
-                }
-                return;
-            }
-            this.parkInteraction({
-                rpcId,
-                method,
-                threadId: p.threadId,
-                turnId: p.turnId,
-                kind: "command_approval",
-                summary: `Command approval required${risk.highRisk ? " [HIGH RISK]" : ""}: ${p.command || "(no command text)"}`,
-                payload: {
-                    command: p.command ?? null,
-                    cwd: p.cwd ?? null,
-                    reason: p.reason ?? null,
-                    kind: p.kind,
-                    highRiskMatched: risk.matchedPattern ?? null,
-                    availableDecisions: p.availableDecisions ?? ["accept", "acceptForSession", "decline", "cancel"],
-                },
-            });
-            return;
-        }
-        if (method === "execCommandApproval") {
-            const p = params;
-            const cmdStr = Array.isArray(p.command) ? p.command.join(" ") : "";
-            const risk = isHighRiskCommand(cmdStr, config.highRiskCommandPatterns);
-            if (config.autoApproveNonHighRisk && !risk.highRisk) {
-                this.sendResponse(rpcId, { decision: "approved" });
-                const tracker = this.findTracker(p.conversationId, null);
-                if (tracker)
-                    tracker.autoApprovedCount += 1;
-                return;
-            }
-            this.parkInteraction({
-                rpcId,
-                method,
-                threadId: p.conversationId,
-                turnId: "",
-                kind: "command_approval",
-                summary: `Legacy command approval required: ${cmdStr}`,
-                payload: { command: cmdStr, cwd: p.cwd, reason: p.reason ?? null },
-            });
-            return;
-        }
-        if (method === "item/fileChange/requestApproval") {
-            const p = params;
-            if (config.autoApproveNonHighRisk && !p.grantRoot) {
-                this.sendResponse(rpcId, { decision: "accept" });
-                const tracker = this.findTracker(p.threadId, p.turnId);
-                if (tracker)
-                    tracker.autoApprovedCount += 1;
-                return;
-            }
-            this.parkInteraction({
-                rpcId,
-                method,
-                threadId: p.threadId,
-                turnId: p.turnId,
-                kind: "file_approval",
-                summary: `File change approval required${p.grantRoot ? ` (grantRoot: ${p.grantRoot})` : ""}`,
-                payload: { itemId: p.itemId, reason: p.reason ?? null, grantRoot: p.grantRoot ?? null },
-            });
-            return;
-        }
-        if (method === "applyPatchApproval") {
-            const p = params;
-            if (config.autoApproveNonHighRisk && !p.grantRoot) {
-                this.sendResponse(rpcId, { decision: "approved" });
-                return;
-            }
-            this.parkInteraction({
-                rpcId,
-                method,
-                threadId: p.conversationId,
-                turnId: "",
-                kind: "file_approval",
-                summary: `Patch approval required${p.grantRoot ? ` (grantRoot: ${p.grantRoot})` : ""}`,
-                payload: { reason: p.reason ?? null, grantRoot: p.grantRoot ?? null },
-            });
-            return;
-        }
-        if (method === "item/tool/requestUserInput") {
-            const p = params;
-            this.parkInteraction({
-                rpcId,
-                method,
-                threadId: p.threadId,
-                turnId: p.turnId,
-                kind: "user_input",
-                summary: `Codex asks user input (${p.questions.length} question(s)): ${p.questions.map((q) => q.header || q.question).join("; ")}`,
-                payload: {
-                    isBlocking: p.isBlocking,
-                    itemId: p.itemId,
-                    questions: p.questions,
-                },
-            });
-            return;
-        }
-        if (method === "item/permissions/requestApproval") {
-            const p = params;
-            this.parkInteraction({
-                rpcId,
-                method,
-                threadId: p.threadId,
-                turnId: p.turnId,
-                kind: "permissions_approval",
-                summary: `Extra permissions requested: ${p.reason || JSON.stringify(p.permissions)}`,
-                payload: {
-                    cwd: p.cwd,
-                    reason: p.reason,
-                    permissions: p.permissions,
-                },
-            });
-            return;
-        }
-        if (method === "mcpServer/elicitation/request") {
-            const p = params;
-            this.parkInteraction({
-                rpcId,
-                method,
-                threadId: p.threadId,
-                turnId: p.turnId || "",
-                kind: "elicitation",
-                summary: `MCP elicitation from ${p.serverName}: ${"message" in p ? p.message : p.title}`,
-                payload: p,
-            });
-            return;
-        }
-        // Fallback: reject unsupported interactive server requests rather than hanging forever.
-        this.writeMessage({
-            jsonrpc: "2.0",
-            id: rpcId,
-            error: { code: -32601, message: `Unsupported server request method: ${method}` },
+            projection.error = storageError(error, tracker.job.jobId);
+            throw projection.error;
+        }).finally(() => {
+            projection.write = undefined;
+            this.wakeWaiters(tracker);
         });
+        projection.write = this.trackWrite(write);
+        return write;
     }
-    parkInteraction(input) {
-        const interactionId = `int_${Date.now()}_${this.nextInteractionSeq++}`;
-        const ctx = this.threadToContext.get(input.threadId);
-        const tracker = this.findTracker(input.threadId, input.turnId);
-        const conversationId = ctx?.conversationId || tracker?.conversationId || "";
-        const role = ctx?.role || tracker?.role || "dev";
-        const entry = {
-            interactionId,
-            rpcId: input.rpcId,
-            method: input.method,
-            threadId: input.threadId,
-            turnId: input.turnId,
-            kind: input.kind,
-            summary: input.summary,
-            payload: input.payload,
-        };
-        this.pendingInteractions.set(interactionId, entry);
-        if (conversationId) {
-            const state = loadState();
-            const conv = getOrCreateConversation(state, conversationId);
-            conv.pendingInteractions = conv.pendingInteractions.filter((item) => item.interactionId !== interactionId);
-            conv.pendingInteractions.push({
-                interactionId,
-                threadId: input.threadId,
-                turnId: input.turnId,
-                role,
-                kind: input.kind,
-                summary: input.summary,
-                payload: input.payload,
-                ownerPid: process.pid,
-                createdAt: new Date().toISOString(),
+    async listModels(includeHidden = false) {
+        const deadline = performance.now() + PRE_WAIT_MS;
+        return (await this.ensureStarted(deadline)).request("model/list", { includeHidden }, { deadline });
+    }
+    runTurn(input) {
+        return this.submit(input, "turn", input.prompt);
+    }
+    runReview(input) {
+        let target;
+        switch (input.targetType) {
+            case "uncommittedChanges":
+                target = { type: "uncommittedChanges" };
+                break;
+            case "baseBranch":
+                if (!input.branch?.trim())
+                    throw new OrchestratorError("INVALID_ARGUMENT", "branch is required");
+                target = { type: "baseBranch", branch: input.branch };
+                break;
+            case "commit":
+                if (!input.commitSha?.trim())
+                    throw new OrchestratorError("INVALID_ARGUMENT", "commit_sha is required");
+                target = { type: "commit", sha: input.commitSha, title: null };
+                break;
+            case "custom":
+                if (!input.instructions?.trim())
+                    throw new OrchestratorError("INVALID_ARGUMENT", "instructions is required");
+                target = { type: "custom", instructions: input.instructions };
+                break;
+            default:
+                throw new OrchestratorError("INVALID_ARGUMENT", "Unknown review target type");
+        }
+        return this.submit({ ...input, role: "review" }, "review", target);
+    }
+    async submit(input, kind, payload) {
+        if (input.requestId !== undefined && !validProtocolId(input.requestId)) {
+            throw new OrchestratorError("INVALID_ARGUMENT", "request_id must be a nonblank ID without surrounding whitespace");
+        }
+        const deadline = performance.now() + PRE_WAIT_MS;
+        const hash = payloadHash([kind, input.role, input.cwd ?? null, payload]);
+        await this.flushBindings();
+        for (const failure of this.jobFailures.values()) {
+            await this.persistJobFailure(failure).catch((error) => {
+                throw failure.job.conversationId === input.conversationId ? error : storageError(error);
             });
-            conv.updatedAt = new Date().toISOString();
-            saveState(state);
         }
-        if (tracker) {
-            this.notifyWaiters(tracker);
+        const newJobId = "job_" + randomUUID();
+        const attemptId = randomUUID();
+        let reservation;
+        const claim = this.store.mutate((state) => {
+            if (this.stopping)
+                throw new OrchestratorError("TRANSPORT_LOST", "MCP server is shutting down", true);
+            const entries = Object.values(jobs(state));
+            const existing = input.requestId && entries.find((entry) => entry.conversationId === input.conversationId && entry.requestId === input.requestId);
+            if (existing) {
+                if (existing.payloadHash !== hash) {
+                    throw new OrchestratorError("IDEMPOTENCY_CONFLICT", "Request ID has a different payload", false, false, existing.jobId);
+                }
+                if (existing.phase !== "rejected" || !existing.failure?.retryable || existing.failure.requires_reconcile) {
+                    return { job: existing };
+                }
+            }
+            const config = loadConfig();
+            const role = ownValue(config.roles, input.role);
+            if (!role)
+                throw new OrchestratorError("INVALID_ARGUMENT", "Unknown role " + input.role);
+            const conv = getOrCreateConversation(state, input.conversationId);
+            const slot = ownValue(conv.roles, input.role);
+            if (slot)
+                this.assertThreadUnbound(state, input.conversationId, input.role, slot.threadId);
+            const cwd = checkWorkspace(input.cwd || slot?.cwd || conv.cwd || process.cwd(), conv, slot);
+            this.assertNoBindingChange(state, input.conversationId, input.role, slot ? [slot.threadId] : []);
+            const writeCapable = (slot?.sandbox ?? role.sandbox) !== "read-only";
+            const writableCwds = writeCapable ? mergeWorkspaces([cwd], slot?.writableCwds) : undefined;
+            const active = entries.filter(reserved);
+            const threadOwner = active.find((entry) => (entry.conversationId === input.conversationId && entry.role === input.role) ||
+                (slot && entry.threadId && sameThreadId(entry.threadId, slot.threadId)));
+            if (threadOwner)
+                throw busy(threadOwner);
+            if (writableCwds)
+                this.assertWritableWorkspaceIdle(state, writableCwds);
+            conv.cwd ||= cwd;
+            const record = {
+                jobId: existing ? existing.jobId : newJobId, attemptId, conversationId: input.conversationId, role: input.role,
+                canonicalCwd: cwd, writableCwds, writeCapable, kind, owner: this.store.owner, requestId: input.requestId,
+                payloadHash: hash, createdAt: new Date().toISOString(), phase: "preparing", threadId: slot?.threadId,
+                acceptedSeq: 1 + entries.reduce((max, entry) => Math.max(max, entry.acceptedSeq ?? 0), 0),
+            };
+            reservation = record;
+            (state.jobs ??= { version: 1, entries: {} }).entries[record.jobId] = record;
+            return { job: record, role };
+        }, (result) => !!result.role).catch((error) => {
+            if (!reservation || !(error instanceof OrchestratorError) || error.code !== "STORAGE_UNAVAILABLE")
+                throw error;
+            const failure = new OrchestratorError(error.code, error.message, true, false, reservation.jobId);
+            this.jobFailures.set(reservation.jobId, { job: reservation, error: failure, reservationOnly: true });
+            throw failure;
+        });
+        const { job, role } = await this.trackWrite(claim);
+        if (role) {
+            const dispatch = this.startJob(job, role, payload, deadline);
+            this.dispatches.add(dispatch);
+            try {
+                await dispatch;
+            }
+            finally {
+                this.dispatches.delete(dispatch);
+            }
+        }
+        return this.waitForJob(job.jobId, input.timeoutSec);
+    }
+    async startJob(job, role, payload, deadline) {
+        const attempt = {};
+        try {
+            const transport = await this.ensureStarted(deadline);
+            const slot = await this.prepareThread(job, role, transport, deadline, attempt);
+            await this.dispatch(job, slot, payload, transport, deadline, attempt);
+        }
+        catch (error) {
+            const failure = error instanceof OrchestratorError ? error :
+                new OrchestratorError("PROTOCOL_ERROR", String(error), false, true, job.jobId);
+            const storageFailed = failure.code === "STORAGE_UNAVAILABLE";
+            const settledError = storageFailed && attempt.turnId
+                ? this.dispatchUnknown(job.jobId, "Could not persist the accepted turn: " + failure.message)
+                : new OrchestratorError(failure.code, failure.message, storageFailed || failure.retryable, !storageFailed && failure.requires_reconcile, job.jobId);
+            const settlement = this.jobFailures.get(job.jobId) ?? {
+                job, error: settledError, turnId: attempt.turnId, slot: storageFailed ? attempt.slot : undefined,
+                threadId: settledError.requires_reconcile ? attempt.threadId : undefined,
+                workspaceScope: settledError.requires_reconcile ? attempt.workspaceScope : undefined,
+            };
+            this.jobFailures.set(job.jobId, settlement);
+            await this.persistJobFailure(settlement);
+            if (storageFailed)
+                throw new OrchestratorError(failure.code, failure.message, true, settledError.requires_reconcile, job.jobId);
+            throw settledError;
         }
     }
-    resolveRoleConfig(config, role) {
-        const found = config.roles[role];
-        if (!found) {
-            throw new Error(`Unknown role "${role}". Available roles: ${Object.keys(config.roles).join(", ")}`);
-        }
-        return found;
+    persistJobFailure(settlement) {
+        if (settlement.write)
+            return settlement.write;
+        const { job, error, turnId, slot, lostTracker, reservationOnly, threadId, workspaceScope } = settlement;
+        const phase = error.requires_reconcile ? "unknown" : "rejected";
+        const write = this.store.mutate((state) => {
+            const current = this.currentAttempt(state, job);
+            if (!current)
+                return false;
+            if (current.phase === phase) {
+                this.store.syncDir();
+                return false;
+            }
+            if (current.phase === "unknown" || !reserved(current) || (reservationOnly && current.phase !== "preparing"))
+                return false;
+            if (lostTracker && (current.generation !== lostTracker.transport.generation || current.turnId !== lostTracker.turnId))
+                return false;
+            let failure = error;
+            if (slot) {
+                try {
+                    this.publishThreadBinding(state, current, slot);
+                }
+                catch (conflict) {
+                    if (!(conflict instanceof OrchestratorError) || !bindingConflicts.has(conflict.code))
+                        throw conflict;
+                    // A verified thread creation can lose a binding race while its write is being recovered.
+                    failure = new OrchestratorError(conflict.code, conflict.message, false, false, job.jobId);
+                }
+            }
+            current.phase = phase;
+            current.failure = failure.describe();
+            if (turnId)
+                current.turnId = turnId;
+            if (threadId)
+                current.threadId = threadId;
+            if (phase === "rejected")
+                delete current.workspaceScopeUnresolved;
+            if (workspaceScope) {
+                current.workspaceScopeUnresolved = workspaceScope.complete ? undefined : true;
+                current.writableCwds = mergeWorkspaces(current.writableCwds, workspaceScope.writableCwds);
+                current.writeCapable ||= !workspaceScope.complete || workspaceScope.writableCwds.length > 0;
+            }
+            if (lostTracker)
+                this.cleanProjection(state, current);
+            return true;
+        }, Boolean).then(() => {
+            if (this.jobFailures.get(job.jobId) === settlement)
+                this.jobFailures.delete(job.jobId);
+            if (lostTracker && this.trackers.get(job.jobId) === lostTracker)
+                this.trackers.delete(job.jobId);
+        }).catch((failure) => {
+            throw new OrchestratorError("STORAGE_UNAVAILABLE", failure.message, true, error.requires_reconcile, job.jobId);
+        }).finally(() => {
+            settlement.write = undefined;
+            if (lostTracker)
+                this.wakeWaiters(lostTracker);
+        });
+        settlement.write = this.trackWrite(write);
+        return write;
     }
-    async ensureRoleThread(conversationId, role, cwdInput) {
-        await this.ensureStarted();
-        const config = loadConfig();
-        const roleCfg = this.resolveRoleConfig(config, role);
-        const state = loadState();
-        const conv = getOrCreateConversation(state, conversationId);
-        const existing = conv.roles[role];
-        const effectiveCwd = cwdInput || existing?.cwd || conv.cwd || process.cwd();
+    async prepareThread(job, config, transport, deadline, attempt) {
+        const state = this.store.read();
+        const conversation = ownValue(state.conversations, job.conversationId);
+        const existing = ownValue(conversation?.roles, job.role);
+        checkWorkspace(job.canonicalCwd, conversation, existing);
+        this.assertJobBindingAvailable(state, job, job.threadId);
         if (existing) {
-            this.threadToContext.set(existing.threadId, { conversationId, role });
-            if (!this.loadedThreads.has(existing.threadId)) {
-                const resumeParams = {
-                    threadId: existing.threadId,
-                };
-                await this.sendRpc("thread/resume", resumeParams);
-                this.loadedThreads.add(existing.threadId);
+            if (!sameThreadId(existing.threadId, job.threadId))
+                throw new OrchestratorError("THREAD_BUSY", "Role binding changed while preparing a job");
+            this.assertThreadUnbound(state, job.conversationId, job.role, existing.threadId);
+            const threadKey = threadIdentity(existing.threadId);
+            const loaded = this.loadedThreads.get(threadKey);
+            if (!loaded || loaded.bindingRevision !== existing.bindingRevision ||
+                loaded.writableCwds?.some((cwd) => !existing.writableCwds?.includes(cwd))) {
+                // A pre-existing thread can already be active in roots we have not seen.
+                await this.store.mutate((latest) => {
+                    const current = this.currentAttempt(latest, job);
+                    if (!current || current.phase !== "preparing")
+                        throw new OrchestratorError("THREAD_BUSY", "Job changed before thread resume");
+                    this.assertJobBindingAvailable(latest, current, existing.threadId);
+                    current.workspaceScopeUnresolved = true;
+                });
+                const response = await transport.request("thread/resume", {
+                    threadId: existing.threadId, ...resumeSettings(existing, job.canonicalCwd),
+                }, { deadline, mutation: true, jobId: job.jobId,
+                    aroundWrite: this.guardWrite((state) => this.assertJobBindingAvailable(state, job, existing.threadId)) }).catch(unverifiedResume);
+                if (!sameThreadId(response?.thread?.id, existing.threadId)) {
+                    throw new UnverifiedThreadError("Resume returned an invalid or different thread ID");
+                }
+                const scope = threadWorkspaces(response, job.canonicalCwd, existing.sandbox);
+                scope.writableCwds = mergeWorkspaces(existing.writableCwds, loaded?.writableCwds, scope.writableCwds);
+                attempt.workspaceScope = scope;
+                if (response.thread.status?.type === "active") {
+                    throw new OrchestratorError("THREAD_BUSY", "The resumed thread is active and requires reconciliation", false, true, job.jobId);
+                }
+                if (!isStartableStatus(response?.thread?.status?.type)) {
+                    throw this.dispatchUnknown(job.jobId, "The resumed thread has no verifiable idle status");
+                }
+                if (!scope.complete)
+                    throw this.dispatchUnknown(job.jobId, "The resumed thread has an unverifiable workspace scope");
+                checkThread(response, existing.threadId, job.canonicalCwd, existing);
+                const slot = { ...existing, writableCwds: scope.writableCwds };
+                attempt.slot = slot;
+                return slot;
             }
             return existing;
         }
-        const startParams = {
-            model: roleCfg.model,
-            cwd: effectiveCwd,
-            sandbox: roleCfg.sandbox,
-            approvalPolicy: roleCfg.approvalPolicy,
-            ephemeral: false,
-            config: roleCfg.reasoningEffort
-                ? { model_reasoning_effort: roleCfg.reasoningEffort }
-                : undefined,
+        // Fresh creation reserves the requested workspace so independent fresh starts can proceed in parallel.
+        // Its returned lifecycle and any additional roots are checked before publishing or starting a turn.
+        const params = {
+            cwd: job.canonicalCwd, model: config.model, sandbox: config.sandbox, approvalPolicy: config.approvalPolicy,
+            ephemeral: false, config: config.reasoningEffort ? { model_reasoning_effort: config.reasoningEffort } : undefined,
         };
-        const started = await this.sendRpc("thread/start", startParams);
-        const threadId = started.thread.id;
-        this.loadedThreads.add(threadId);
-        this.threadToContext.set(threadId, { conversationId, role });
-        const slot = {
-            role,
-            threadId,
-            model: started.model || roleCfg.model,
-            reasoningEffort: started.reasoningEffort ?? roleCfg.reasoningEffort ?? null,
-            sandbox: roleCfg.sandbox,
-            approvalPolicy: roleCfg.approvalPolicy,
-            cwd: started.cwd || effectiveCwd,
-            turnCount: 0,
-            compactedCount: 0,
-            lastUsage: null,
-            totalInputTokens: 0,
-            totalCachedInputTokens: 0,
-            totalOutputTokens: 0,
-            updatedAt: new Date().toISOString(),
-        };
-        conv.cwd = conv.cwd || slot.cwd;
-        conv.roles[role] = slot;
-        conv.updatedAt = new Date().toISOString();
-        saveState(state);
+        const response = await transport.request("thread/start", params, {
+            deadline, mutation: true, jobId: job.jobId, aroundWrite: this.guardWrite((state) => this.assertJobBindingAvailable(state, job)),
+        });
+        const scope = threadWorkspaces(response, job.canonicalCwd, config.sandbox);
+        attempt.workspaceScope = scope;
+        const id = response?.thread?.id;
+        if (!validProtocolId(id))
+            throw new UnverifiedThreadError("Thread start returned an invalid thread ID");
+        attempt.threadId = id;
+        if (!isStartableStatus(response.thread.status?.type)) {
+            throw new UnverifiedThreadError("The new thread has no verifiable idle status");
+        }
+        if (!scope.complete)
+            throw this.dispatchUnknown(job.jobId, "The new thread has an unverifiable workspace scope");
+        const slot = roleSlot(job.role, {
+            ...config, threadId: id, model: response.model || config.model, cwd: response.cwd || job.canonicalCwd,
+            reasoningEffort: response.reasoningEffort ?? config.reasoningEffort, writableCwds: scope.writableCwds,
+        });
+        try {
+            checkThread(response, id, job.canonicalCwd, config);
+        }
+        catch (error) {
+            throw this.dispatchUnknown(job.jobId, error.message);
+        }
+        slot.cwd = job.canonicalCwd;
+        attempt.slot = slot;
+        await this.store.mutate((state) => {
+            const current = this.currentAttempt(state, job);
+            if (!current)
+                throw this.dispatchUnknown(job.jobId, "Job changed during thread start");
+            this.publishThreadBinding(state, current, slot);
+        });
+        delete attempt.slot;
         return slot;
     }
-    createTracker(conversationId, role, threadId, turnId) {
-        // Drop any older uncollected completed trackers for this thread when starting a new turn.
-        for (const [key, existing] of this.activeTurns.entries()) {
-            if (existing.threadId === threadId && existing.completed) {
-                this.activeTurns.delete(key);
-            }
-        }
-        const tracker = {
-            threadId,
-            turnId,
-            conversationId,
-            role,
-            agentMessages: [],
-            fileChanges: [],
-            commands: [],
-            autoApprovedCount: 0,
-            compacted: false,
-            tokenUsage: null,
-            completed: false,
-            persisted: false,
-            recentProgress: [],
-            waiters: new Set(),
-        };
-        this.activeTurns.set(`${threadId}:${turnId}`, tracker);
-        return tracker;
+    publishThreadBinding(state, job, slot) {
+        const id = slot.threadId;
+        this.assertThreadUnbound(state, job.conversationId, job.role, id);
+        const owner = Object.values(jobs(state)).find((entry) => entry.jobId !== job.jobId && reserved(entry) &&
+            entry.threadId && sameThreadId(entry.threadId, id));
+        if (owner)
+            throw new OrchestratorError("THREAD_BUSY", "New thread overlaps an existing job reservation");
+        const conv = getOrCreateConversation(state, job.conversationId);
+        const existing = ownValue(conv.roles, job.role);
+        if (existing && !sameThreadId(existing.threadId, id))
+            throw new OrchestratorError("THREAD_BUSY", "Role binding changed during thread start");
+        checkWorkspace(job.canonicalCwd, conv, existing);
+        const writableCwds = job.writeCapable ? mergeWorkspaces([job.canonicalCwd], job.writableCwds, existing?.writableCwds, slot.writableCwds) : undefined;
+        this.assertJobBindingAvailable(state, { ...job, writableCwds }, id);
+        job.threadId = id;
+        job.writableCwds = writableCwds;
+        if (existing?.bindingRevision && isDeepStrictEqual(existing.writableCwds, writableCwds))
+            return existing;
+        const published = { ...(existing ?? slot), bindingRevision: existing ? randomUUID() : slot.bindingRevision, writableCwds };
+        conv.roles = { ...conv.roles, [job.role]: published };
+        conv.cwd ||= slot.cwd;
+        conv.updatedAt = slot.updatedAt;
+        return published;
     }
-    getPendingForThread(threadId) {
-        for (const item of this.pendingInteractions.values()) {
-            if (item.threadId === threadId)
-                return item;
+    async dispatch(job, slot, payload, transport, deadline, attempt) {
+        const published = await this.store.mutate((state) => {
+            const current = this.currentAttempt(state, job);
+            if (!current || current.phase !== "preparing")
+                throw this.dispatchUnknown(job.jobId, "Job changed before dispatch");
+            const binding = this.publishThreadBinding(state, current, slot);
+            current.phase = "starting";
+            delete current.workspaceScopeUnresolved;
+            current.generation = transport.generation;
+            current.threadId = slot.threadId;
+            return binding;
+        });
+        delete attempt.slot;
+        if (this.transport === transport) {
+            const key = threadIdentity(slot.threadId);
+            this.loadedThreads.set(key, { bindingRevision: published.bindingRevision,
+                writableCwds: mergeWorkspaces(this.loadedThreads.get(key)?.writableCwds, slot.writableCwds, published.writableCwds) });
         }
-        return undefined;
-    }
-    persistTrackerOutcome(tracker, fallbackSlot) {
-        if (!tracker.completed || tracker.persisted)
-            return;
-        tracker.persisted = true;
-        const state = loadState();
-        const conv = getOrCreateConversation(state, tracker.conversationId);
-        const stored = conv.roles[tracker.role] || fallbackSlot;
-        if (!stored)
-            return;
-        stored.turnCount += 1;
-        if (tracker.compacted)
-            stored.compactedCount += 1;
-        if (tracker.tokenUsage) {
-            stored.lastUsage = tracker.tokenUsage;
-            stored.totalInputTokens += tracker.tokenUsage.inputTokens;
-            stored.totalCachedInputTokens += tracker.tokenUsage.cachedInputTokens;
-            stored.totalOutputTokens += tracker.tokenUsage.outputTokens;
-        }
-        stored.updatedAt = new Date().toISOString();
-        conv.roles[tracker.role] = stored;
-        conv.updatedAt = new Date().toISOString();
-        saveState(state);
-    }
-    summarizeTrackerOutputs(tracker) {
-        const dedupFiles = new Map();
-        for (const fc of tracker.fileChanges) {
-            dedupFiles.set(fc.path, fc);
-        }
-        const allFiles = Array.from(dedupFiles.values());
-        const fileChanges = allFiles.slice(-50);
-        const commandsRun = tracker.commands.slice(-15);
-        return {
-            fileChanges,
-            fileChangesTotal: allFiles.length,
-            commandsRun,
-            commandsRunTotal: tracker.commands.length,
-        };
-    }
-    async waitForTurnSlice(tracker, slot, timeoutSec) {
-        const effectiveTimeoutSec = clampTurnTimeoutSec(timeoutSec, loadConfig().defaultTurnTimeoutSec);
-        const deadline = Date.now() + effectiveTimeoutSec * 1000;
-        while (true) {
-            const pending = this.getPendingForThread(tracker.threadId);
-            if (pending) {
-                const summary = this.summarizeTrackerOutputs(tracker);
-                return {
-                    status: "awaiting_interaction",
-                    conversationId: tracker.conversationId,
-                    role: tracker.role,
-                    threadId: tracker.threadId,
-                    turnId: tracker.turnId,
-                    model: slot.model,
-                    reasoningEffort: slot.reasoningEffort,
-                    finalMessage: tracker.agentMessages[tracker.agentMessages.length - 1] || "",
-                    fileChanges: summary.fileChanges,
-                    fileChangesTotal: summary.fileChangesTotal,
-                    commandsRun: summary.commandsRun,
-                    commandsRunTotal: summary.commandsRunTotal,
-                    autoApprovedCount: tracker.autoApprovedCount,
-                    compacted: tracker.compacted,
-                    usage: tracker.tokenUsage,
-                    effectiveTimeoutSec,
-                    interaction: {
-                        interactionId: pending.interactionId,
-                        threadId: pending.threadId,
-                        turnId: pending.turnId,
-                        role: tracker.role,
-                        kind: pending.kind,
-                        summary: pending.summary,
-                        payload: pending.payload,
-                        createdAt: new Date().toISOString(),
-                    },
-                    recentProgress: [...tracker.recentProgress],
-                };
+        const key = routeKey(transport.generation, slot.threadId);
+        const pending = { jobId: job.jobId, deadline: Math.min(deadline, performance.now() + 15_000), bytes: 0, events: [] };
+        this.pendingDispatches.set(key, pending);
+        let tracker;
+        try {
+            let response;
+            const options = { deadline, mutation: true, jobId: job.jobId,
+                aroundWrite: this.guardWrite((state) => {
+                    const current = this.currentAttempt(state, job);
+                    if (!current || current.phase !== "starting")
+                        throw new OrchestratorError("THREAD_BUSY", "Job changed before the frame could be written");
+                    this.assertJobBindingAvailable(state, current, slot.threadId);
+                }) };
+            try {
+                if (typeof payload === "string") {
+                    const params = {
+                        threadId: slot.threadId, input: [{ type: "text", text: payload, text_elements: [] }],
+                        effort: slot.reasoningEffort ?? undefined,
+                    };
+                    response = await transport.request("turn/start", params, options);
+                }
+                else {
+                    const params = { threadId: slot.threadId, target: payload, delivery: "inline" };
+                    response = await transport.request("review/start", params, options);
+                }
             }
-            if (tracker.completed) {
-                this.persistTrackerOutcome(tracker, slot);
-                this.activeTurns.delete(`${tracker.threadId}:${tracker.turnId}`);
-                const summary = this.summarizeTrackerOutputs(tracker);
-                const mappedStatus = tracker.turnStatus === "failed"
-                    ? "failed"
-                    : tracker.turnStatus === "interrupted"
-                        ? "interrupted"
-                        : "completed";
-                return {
-                    status: mappedStatus,
-                    conversationId: tracker.conversationId,
-                    role: tracker.role,
-                    threadId: tracker.threadId,
-                    turnId: tracker.turnId,
-                    model: slot.model,
-                    reasoningEffort: slot.reasoningEffort,
-                    finalMessage: tracker.agentMessages[tracker.agentMessages.length - 1] || "",
-                    fileChanges: summary.fileChanges,
-                    fileChangesTotal: summary.fileChangesTotal,
-                    commandsRun: summary.commandsRun,
-                    commandsRunTotal: summary.commandsRunTotal,
-                    autoApprovedCount: tracker.autoApprovedCount,
-                    compacted: tracker.compacted,
-                    usage: tracker.tokenUsage,
-                    effectiveTimeoutSec,
-                    error: tracker.turnError ?? undefined,
-                };
+            catch (error) {
+                if (pending.failure)
+                    throw pending.failure;
+                if (pending.startedTurnId)
+                    throw this.dispatchUnknown(job.jobId, "Start RPC failed after turn/started");
+                throw error;
             }
-            const remaining = deadline - Date.now();
-            if (remaining <= 0) {
-                const summary = this.summarizeTrackerOutputs(tracker);
-                return {
-                    status: "running",
-                    conversationId: tracker.conversationId,
-                    role: tracker.role,
-                    threadId: tracker.threadId,
-                    turnId: tracker.turnId,
-                    model: slot.model,
-                    reasoningEffort: slot.reasoningEffort,
-                    finalMessage: tracker.agentMessages[tracker.agentMessages.length - 1] || "",
-                    fileChanges: summary.fileChanges,
-                    fileChangesTotal: summary.fileChangesTotal,
-                    commandsRun: summary.commandsRun,
-                    commandsRunTotal: summary.commandsRunTotal,
-                    autoApprovedCount: tracker.autoApprovedCount,
-                    compacted: tracker.compacted,
-                    usage: tracker.tokenUsage,
-                    effectiveTimeoutSec,
-                    recentProgress: [...tracker.recentProgress],
-                };
+            const turn = response?.turn;
+            const id = turn?.id;
+            const reviewThreadId = typeof payload !== "string" ? response?.reviewThreadId : slot.threadId;
+            if (!validProtocolId(id) || !validProtocolId(reviewThreadId)) {
+                throw new UnverifiedThreadError("Start response returned an invalid thread or turn ID");
             }
-            await new Promise((resolve) => {
-                const timer = setTimeout(() => {
-                    tracker.waiters.delete(wake);
-                    resolve();
-                }, Math.min(remaining, 1000));
-                const wake = () => {
-                    clearTimeout(timer);
-                    tracker.waiters.delete(wake);
-                    resolve();
-                };
-                tracker.waiters.add(wake);
+            if ((!terminal(turn.status) && turn.status !== "inProgress") || !sameThreadId(reviewThreadId, slot.threadId)) {
+                throw this.dispatchUnknown(job.jobId, "Start response did not match the expected thread or turn");
+            }
+            attempt.turnId = id;
+            const hasTerminal = () => terminal(turn.status) || pending.events.some((event) => event.turnId === id && event.message.method === "turn/completed" &&
+                terminal(event.message.params.turn?.status));
+            const checkPending = () => {
+                if (pending.failure)
+                    throw pending.failure;
+                if ((pending.startedTurnId && pending.startedTurnId !== id) ||
+                    this.retiredTurns.has(routeKey(transport.generation, slot.threadId, id))) {
+                    throw this.dispatchUnknown(job.jobId, "Start response did not match the expected turn");
+                }
+                if (this.transport !== transport && !hasTerminal()) {
+                    throw this.dispatchUnknown(job.jobId, "App Server retired during start");
+                }
+            };
+            checkPending();
+            let terminalOnly = false;
+            const confirmed = await this.store.mutate((state) => {
+                const current = this.currentAttempt(state, job);
+                if (!current || current.phase !== "starting" || current.generation !== transport.generation) {
+                    throw this.dispatchUnknown(job.jobId, "Job changed during dispatch");
+                }
+                current.turnId = id;
+                current.phase = "running";
+                return current;
+            }).catch((error) => {
+                if (!(error instanceof OrchestratorError) || error.code !== "STORAGE_UNAVAILABLE" || !hasTerminal())
+                    throw error;
+                // Keep the verified terminal evidence even when the intermediate update failed.
+                terminalOnly = true;
+                return { ...job, threadId: slot.threadId, turnId: id, generation: transport.generation };
             });
+            checkPending();
+            tracker = {
+                job: confirmed, slot, transport, turnId: id, seenItems: new Set(), finalMessage: "", files: new Map(),
+                commands: [], commandsTotal: 0, autoApprovedCount: 0, compacted: false, usage: null, progress: [],
+                sealed: false, cancelling: false, waiters: new Set(),
+            };
+            this.trackers.set(job.jobId, tracker);
+            if (!terminalOnly && this.transport === transport)
+                this.routes.set(routeKey(transport.generation, slot.threadId, id), tracker);
+            for (const event of pending.events) {
+                if (event.turnId === id && (event.message.id === undefined || (!terminalOnly && this.transport === transport))) {
+                    this.applyEvent(tracker, event);
+                }
+            }
+            if (terminal(turn.status))
+                this.acceptTerminal(tracker, turn);
+        }
+        catch (error) {
+            if (tracker && !tracker.sealed) {
+                // Replay failures must fence the route as rigorously as malformed live frames.
+                if (this.transport === transport) {
+                    transport.close(new OrchestratorError("PROTOCOL_ERROR", "Invalid buffered turn event: " + String(error)));
+                }
+                else {
+                    this.trackers.delete(job.jobId);
+                }
+            }
+            throw error;
+        }
+        finally {
+            this.pendingDispatches.delete(key);
         }
     }
-    async listModels(includeHidden = false) {
-        await this.ensureStarted();
-        return this.sendRpc("model/list", { includeHidden });
+    interactionResponse(entry, raw) {
+        const { kind, payload } = entry.summary;
+        const invalid = () => new OrchestratorError("INVALID_ARGUMENT", "Response does not match the interaction's offered options");
+        if (kind === "command_approval" || kind === "file_approval") {
+            const decision = isRecord(raw) ? raw.decision : raw;
+            const choices = isRecord(payload) && Array.isArray(payload.availableDecisions) ? payload.availableDecisions : approvalDecisions;
+            if (!choices.some((choice) => isDeepStrictEqual(choice, decision)))
+                throw invalid();
+            return { decision };
+        }
+        if (kind === "user_input") {
+            if (!isRecord(raw))
+                throw invalid();
+            const answers = Object.hasOwn(raw, "answers") ? raw.answers : raw;
+            if (!isRecord(answers) || !Object.keys(answers).length)
+                throw invalid();
+            const questions = payload.questions;
+            const normalized = [];
+            for (const [id, value] of Object.entries(answers)) {
+                const question = questions.find((question) => question.id === id);
+                const supplied = isRecord(value) ? value.answers : value;
+                const values = typeof supplied === "string" ? [supplied] : supplied;
+                if (!question || !Array.isArray(values) || !values.length ||
+                    !values.every((answer) => typeof answer === "string" &&
+                        (question.isOther || !question.options?.length || question.options.some((option) => option.label === answer)))) {
+                    throw invalid();
+                }
+                normalized.push([id, { answers: values }]);
+            }
+            return { answers: Object.fromEntries(normalized) };
+        }
+        if (kind === "permissions_approval") {
+            if (raw === "decline" || raw === "cancel" || raw === "turn" || raw === "session") {
+                return { permissions: {}, scope: raw === "session" ? "session" : "turn" };
+            }
+            if (!isRecord(raw) || !isRecord(raw.permissions) || (raw.scope !== "turn" && raw.scope !== "session") ||
+                (raw.strictAutoReview !== undefined && typeof raw.strictAutoReview !== "boolean"))
+                throw invalid();
+            const requested = payload.permissions;
+            if (!Object.entries(raw.permissions).every(([key, value]) => (key === "network" || key === "fileSystem") && value !== null && isDeepStrictEqual(value, requested?.[key]))) {
+                throw invalid();
+            }
+            return { permissions: raw.permissions, scope: raw.scope, strictAutoReview: raw.strictAutoReview };
+        }
+        const action = isRecord(raw) ? raw.action : raw;
+        if (action !== "accept" && action !== "decline" && action !== "cancel")
+            throw invalid();
+        if (isRecord(raw) && ((raw.content != null && !isRecord(raw.content)) || (raw._meta != null && !isRecord(raw._meta)))) {
+            throw invalid();
+        }
+        const content = action === "accept" && isRecord(raw) ? raw.content ?? null : null;
+        return { action, content, _meta: isRecord(raw) ? raw._meta ?? null : null };
     }
-    async runTurn(input) {
-        const config = loadConfig();
-        const slot = await this.ensureRoleThread(input.conversationId, input.role, input.cwd);
-        // Prevent starting a second concurrent turn on a thread that already has one active.
-        const existingActive = this.findTracker(slot.threadId, null);
-        if (existingActive && !existingActive.completed) {
-            return this.waitForTurnSlice(existingActive, slot, input.timeoutSec ?? config.defaultTurnTimeoutSec);
-        }
-        const params = {
-            threadId: slot.threadId,
-            input: [{ type: "text", text: input.prompt, text_elements: [] }],
-            effort: slot.reasoningEffort ?? undefined,
-        };
-        const started = await this.sendRpc("turn/start", params);
-        const tracker = this.createTracker(input.conversationId, input.role, slot.threadId, started.turn.id);
-        return this.waitForTurnSlice(tracker, slot, input.timeoutSec ?? config.defaultTurnTimeoutSec);
+    ownedJob(conversationId, id) {
+        const job = ownValue(jobs(this.store.read()), id);
+        if (!job || job.conversationId !== conversationId)
+            throw new OrchestratorError("JOB_NOT_FOUND", "Job not found");
+        return job;
     }
-    async runReview(input) {
-        const config = loadConfig();
-        const role = "review";
-        const slot = await this.ensureRoleThread(input.conversationId, role, input.cwd);
-        let target;
-        if (input.targetType === "uncommittedChanges") {
-            target = { type: "uncommittedChanges" };
+    syncSnapshot(jobId) {
+        try {
+            this.store.syncDir();
         }
-        else if (input.targetType === "baseBranch") {
-            if (!input.branch)
-                throw new Error("branch is required when target_type=baseBranch");
-            target = { type: "baseBranch", branch: input.branch };
+        catch (error) {
+            throw storageError(error, jobId);
         }
-        else if (input.targetType === "commit") {
-            if (!input.commitSha)
-                throw new Error("commit_sha is required when target_type=commit");
-            target = { type: "commit", sha: input.commitSha, title: null };
-        }
-        else {
-            if (!input.instructions)
-                throw new Error("instructions is required when target_type=custom");
-            target = { type: "custom", instructions: input.instructions };
-        }
-        const params = {
-            threadId: slot.threadId,
-            target,
-            delivery: "inline",
-        };
-        const res = await this.sendRpc("review/start", params);
-        const tracker = this.createTracker(input.conversationId, role, res.reviewThreadId || slot.threadId, res.turn.id);
-        return this.waitForTurnSlice(tracker, slot, input.timeoutSec ?? config.defaultTurnTimeoutSec);
     }
-    normalizeInteractionResponse(interaction, rawResponse) {
-        if (interaction.kind === "command_approval") {
-            if (typeof rawResponse === "string") {
-                if (interaction.method === "execCommandApproval") {
-                    const legacyMap = {
-                        accept: "approved",
-                        acceptForSession: "approved_for_session",
-                        decline: "denied",
-                        cancel: "abort",
+    durableResult(job) {
+        if (!job.result && !job.failure)
+            return;
+        this.syncSnapshot(job.jobId);
+        if (job.failure)
+            throw storedError(job.failure);
+        return job.result;
+    }
+    async result(conversationId, id) {
+        this.ownedJob(conversationId, id);
+        await this.recoverJob(id);
+        const job = this.ownedJob(conversationId, id);
+        const result = this.durableResult(job);
+        if (result)
+            return result;
+        if (!this.ownerMayBeRunning(job))
+            throw this.dispatchUnknown(id, "Job owner exited before settlement");
+        throw new OrchestratorError("RESULT_NOT_READY", "Job has no saved terminal result yet", true, false, id);
+    }
+    async recoverJob(id, includeClaimedProjections = true) {
+        const failed = this.jobFailures.get(id);
+        if (failed)
+            await this.persistJobFailure(failed);
+        const tracker = this.trackers.get(id);
+        if (tracker?.interruptClaim)
+            await tracker.interruptClaim.catch(() => { });
+        if (tracker?.terminalResult)
+            await this.settleTerminal(tracker, tracker.terminalResult);
+        else if (tracker?.interruptRejected)
+            await this.restoreInterruptedTurn(tracker);
+        if (tracker?.storageFailure)
+            throw tracker.storageFailure;
+        for (const [entry, projection] of this.projections) {
+            if (entry.tracker.job.jobId === id && (includeClaimedProjections || !entry.claim)) {
+                await this.persistProjection(entry, projection);
+            }
+        }
+        for (const [key, settlement] of this.steerSettlements) {
+            if (settlement.job.jobId === id)
+                await this.persistSteer(key, settlement);
+        }
+    }
+    async waitForJob(id, timeoutSec) {
+        const effectiveTimeoutSec = clampTurnTimeoutSec(timeoutSec, loadConfig().defaultTurnTimeoutSec);
+        const deadline = performance.now() + effectiveTimeoutSec * 1000;
+        let retriedSettlement = false;
+        await this.recoverJob(id);
+        while (true) {
+            if (this.stopping)
+                throw new OrchestratorError("TRANSPORT_LOST", "MCP server is shutting down", true, false, id);
+            const failed = this.jobFailures.get(id);
+            if (failed)
+                await this.persistJobFailure(failed);
+            const tracker = this.trackers.get(id);
+            if (tracker?.settlement)
+                await tracker.settlement;
+            if (tracker?.storageFailure && tracker.terminalResult && !retriedSettlement) {
+                retriedSettlement = true;
+                await this.settleTerminal(tracker, tracker.terminalResult);
+            }
+            if (tracker?.storageFailure)
+                throw tracker.storageFailure;
+            for (const [entry, projection] of this.projections) {
+                if (entry.tracker === tracker && projection.error)
+                    throw projection.error;
+            }
+            const remaining = deadline - performance.now();
+            if (tracker && !tracker.sealed) {
+                const pending = !tracker.cancelling && [...this.interactions.values()].find((entry) => entry.tracker === tracker && entry.ready && !entry.claim);
+                if (pending || remaining <= 0) {
+                    const view = { ...resultView(tracker.job, tracker.slot, tracker), effectiveTimeoutSec, recentProgress: tracker.progress.slice() };
+                    return pending ? { ...view, status: "awaiting_interaction", interaction: pending.summary } : view;
+                }
+            }
+            else {
+                const state = this.store.read();
+                const job = jobs(state)[id];
+                if (!job)
+                    throw new OrchestratorError("JOB_NOT_FOUND", "Job not found");
+                const result = this.durableResult(job);
+                if (result)
+                    return { ...result, effectiveTimeoutSec };
+                if (!tracker && !this.ownerMayBeRunning(job))
+                    throw this.dispatchUnknown(id, "Job owner exited before settlement");
+                if (remaining <= 0) {
+                    this.syncSnapshot(job.jobId);
+                    const slot = ownValue(ownValue(state.conversations, job.conversationId)?.roles, job.role);
+                    return { ...resultView(job, sameThreadId(slot?.threadId, job.threadId) ? slot : undefined), effectiveTimeoutSec };
+                }
+            }
+            if (tracker) {
+                await new Promise((resolve) => {
+                    const wake = () => {
+                        clearTimeout(timer);
+                        tracker.waiters.delete(wake);
+                        resolve();
                     };
-                    return { decision: legacyMap[rawResponse] || rawResponse };
-                }
-                return { decision: rawResponse };
+                    const timer = setTimeout(wake, Math.max(1, remaining));
+                    tracker.waiters.add(wake);
+                });
             }
-            return rawResponse;
-        }
-        if (interaction.kind === "file_approval") {
-            if (typeof rawResponse === "string") {
-                if (interaction.method === "applyPatchApproval") {
-                    const legacyMap = {
-                        accept: "approved",
-                        acceptForSession: "approved_for_session",
-                        decline: "denied",
-                        cancel: "abort",
-                    };
-                    return { decision: legacyMap[rawResponse] || rawResponse };
-                }
-                return { decision: rawResponse };
+            else {
+                await delay(Math.min(100, Math.max(1, remaining)));
             }
-            return rawResponse;
         }
-        if (interaction.kind === "user_input") {
-            if (rawResponse && typeof rawResponse === "object") {
-                const obj = rawResponse;
-                const answersObj = (obj.answers && typeof obj.answers === "object" ? obj.answers : obj);
-                const normalized = {};
-                for (const [qId, val] of Object.entries(answersObj)) {
-                    if (typeof val === "string") {
-                        normalized[qId] = { answers: [val] };
-                    }
-                    else if (Array.isArray(val)) {
-                        normalized[qId] = { answers: val.map(String) };
-                    }
-                    else if (val && typeof val === "object" && Array.isArray(val.answers)) {
-                        normalized[qId] = { answers: (val.answers).map(String) };
-                    }
-                }
-                return { answers: normalized };
-            }
-            return rawResponse;
-        }
-        if (interaction.kind === "permissions_approval") {
-            if (typeof rawResponse === "string") {
-                return {
-                    permissions: {},
-                    scope: rawResponse === "session" ? "session" : "turn",
-                };
-            }
-            return rawResponse;
-        }
-        if (interaction.kind === "elicitation") {
-            if (typeof rawResponse === "string") {
-                return { action: rawResponse, content: null, _meta: null };
-            }
-            return rawResponse;
-        }
-        return rawResponse;
+    }
+    ownerMayBeRunning(job) {
+        if (job.owner.pid === process.pid)
+            return job.owner.instanceId === this.store.owner.instanceId;
+        return isProcessAlive(job.owner.pid);
     }
     async replyInteraction(input) {
-        await this.ensureStarted();
-        const interaction = this.pendingInteractions.get(input.interactionId);
-        if (!interaction) {
-            throw new Error(`Pending interaction "${input.interactionId}" not found in active app-server process.`);
+        await this.flushRecovery(input.conversationId);
+        const match = [...this.interactions].find(([, entry]) => entry.summary.interactionId === input.interactionId);
+        const stale = () => new OrchestratorError("STALE_INTERACTION", "No answerable interaction for this conversation");
+        if (!match)
+            throw stale();
+        const [key, entry] = match;
+        const { tracker } = entry;
+        const live = () => this.interactions.get(key) === entry && tracker.transport === this.transport && !tracker.sealed;
+        if (entry.claim || !live() || tracker.job.conversationId !== input.conversationId)
+            throw stale();
+        await this.recoverJob(tracker.job.jobId);
+        if (!entry.ready || entry.claim || !live() || tracker.cancelling)
+            throw stale();
+        const response = this.interactionResponse(entry, input.response);
+        const claim = Symbol();
+        entry.claim = claim;
+        entry.ready = false;
+        const current = () => live() && entry.claim === claim && !tracker.cancelling;
+        try {
+            try {
+                await this.removeInteractionProjection(entry);
+            }
+            catch (error) {
+                if (live())
+                    await this.queueProjection(key, entry, true, claim);
+                throw error;
+            }
+            try {
+                if (!current())
+                    throw stale();
+                await tracker.transport.send({ id: entry.rpcId, result: response }, undefined, current);
+            }
+            catch (error) {
+                if (live() && error instanceof OrchestratorError && !error.requires_reconcile) {
+                    await this.queueProjection(key, entry, true, claim);
+                }
+                throw error;
+            }
         }
-        const payload = this.normalizeInteractionResponse(interaction, input.response);
-        this.sendResponse(interaction.rpcId, payload);
-        this.pendingInteractions.delete(input.interactionId);
-        const state = loadState();
-        const conv = getOrCreateConversation(state, input.conversationId);
-        conv.pendingInteractions = conv.pendingInteractions.filter((item) => item.interactionId !== input.interactionId);
-        conv.updatedAt = new Date().toISOString();
-        saveState(state);
-        const tracker = this.findTracker(interaction.threadId, interaction.turnId);
-        const slot = conv.roles[this.threadToContext.get(interaction.threadId)?.role || "dev"];
-        if (!tracker || !slot) {
-            throw new Error(`Active turn tracker not found for thread ${interaction.threadId}`);
+        finally {
+            if (entry.claim === claim) {
+                entry.claim = undefined;
+                this.wakeWaiters(tracker);
+            }
         }
-        const config = loadConfig();
-        return this.waitForTurnSlice(tracker, slot, input.timeoutSec ?? config.defaultTurnTimeoutSec);
+        return this.waitForJob(tracker.job.jobId, input.timeoutSec);
     }
     async waitOrInterrupt(input) {
-        await this.ensureStarted();
-        const state = loadState();
-        const conv = state.conversations[input.conversationId];
-        const slot = conv?.roles?.[input.role];
-        if (!slot) {
-            throw new Error(`No active thread for role "${input.role}" in conversation ${input.conversationId}`);
+        const scope = Object.values(jobs(this.store.read())).filter((entry) => entry.conversationId === input.conversationId && entry.role === (input.role ?? "dev"));
+        scope.reverse().sort((a, b) => (b.acceptedSeq ?? 0) - (a.acceptedSeq ?? 0));
+        let job = input.jobId ? this.ownedJob(input.conversationId, input.jobId) : scope.find(reserved) ?? scope[0];
+        if (!job)
+            throw new OrchestratorError("JOB_NOT_FOUND", "No job found for role " + (input.role ?? "dev"));
+        if (input.role !== undefined && job.role !== input.role) {
+            throw new OrchestratorError("INVALID_ARGUMENT", "role does not match the selected job");
         }
-        const tracker = this.findTracker(slot.threadId, null, input.action === "wait");
-        if (!tracker) {
-            throw new Error(`No in-flight turn found for role "${input.role}" (thread ${slot.threadId})`);
+        if (input.action === "interrupt") {
+            await this.recoverJob(job.jobId);
+            job = this.ownedJob(input.conversationId, job.jobId);
         }
-        if (input.action === "interrupt" && !tracker.completed) {
-            const params = {
-                threadId: tracker.threadId,
-                turnId: tracker.turnId,
-            };
-            await this.sendRpc("turn/interrupt", params);
+        if (input.action === "interrupt" && !job.result && !job.failure) {
+            const tracker = this.trackers.get(job.jobId);
+            if (!tracker || tracker.transport !== this.transport) {
+                throw this.dispatchUnknown(job.jobId, "The active turn is not owned by this App Server connection");
+            }
+            if (!tracker.sealed && !tracker.cancelling) {
+                tracker.cancelling = true;
+                const claim = this.store.mutate((state) => {
+                    const current = this.currentAttempt(state, tracker.job);
+                    if (tracker.sealed || tracker.transport !== this.transport || current?.phase !== "running")
+                        return false;
+                    current.phase = "cancelling";
+                    this.cleanProjection(state, current);
+                    return true;
+                }, Boolean).catch((error) => {
+                    // No interrupt was sent, but the cancelling snapshot may already be visible.
+                    tracker.interruptRejected = true;
+                    this.wakeWaiters(tracker);
+                    throw new OrchestratorError("STORAGE_UNAVAILABLE", error.message, true, false, job.jobId);
+                }).finally(() => { tracker.interruptClaim = undefined; });
+                tracker.interruptClaim = this.trackWrite(claim);
+                const send = await claim;
+                if (send && !this.stopping && !tracker.sealed && tracker.transport === this.transport) {
+                    try {
+                        await tracker.transport.request("turn/interrupt", { threadId: job.threadId, turnId: job.turnId }, { mutation: true, jobId: job.jobId });
+                    }
+                    catch (error) {
+                        if (!tracker.sealed) {
+                            if (error instanceof OrchestratorError && !error.requires_reconcile) {
+                                tracker.interruptRejected = true;
+                                await this.restoreInterruptedTurn(tracker);
+                            }
+                            if (!tracker.sealed)
+                                throw error;
+                        }
+                    }
+                }
+            }
         }
-        const config = loadConfig();
-        return this.waitForTurnSlice(tracker, slot, input.timeoutSec ?? config.defaultTurnTimeoutSec);
+        return this.waitForJob(job.jobId, input.timeoutSec);
     }
-    async forkRoleThread(conversationId, role) {
-        await this.ensureStarted();
-        const state = loadState();
-        const conv = getOrCreateConversation(state, conversationId);
-        const existing = conv.roles[role];
-        if (!existing) {
-            throw new Error(`Cannot fork role "${role}": no existing thread in conversation ${conversationId}`);
+    restoreInterruptedTurn(tracker) {
+        if (tracker.interruptRollback)
+            return tracker.interruptRollback;
+        const write = this.store.mutate((state) => {
+            if (tracker.sealed || tracker.transport !== this.transport)
+                return false;
+            const job = this.currentAttempt(state, tracker.job);
+            if (!job || (job.phase !== "cancelling" && job.phase !== "running") || job.turnId !== tracker.turnId ||
+                job.owner.instanceId !== this.store.owner.instanceId)
+                return false;
+            job.phase = "running";
+            const conv = ownValue(state.conversations, job.conversationId);
+            if (conv) {
+                this.cleanProjection(state, job);
+                for (const entry of this.interactions.values()) {
+                    if (entry.tracker === tracker && entry.ready)
+                        conv.pendingInteractions.push(entry.summary);
+                }
+                conv.updatedAt = new Date().toISOString();
+            }
+            return true;
+        }, Boolean).then((restored) => {
+            tracker.interruptRejected = false;
+            if (restored)
+                tracker.cancelling = false;
+            this.wakeWaiters(tracker);
+        }).catch((error) => {
+            throw new OrchestratorError("STORAGE_UNAVAILABLE", error.message, true, false, tracker.job.jobId);
+        }).finally(() => { tracker.interruptRollback = undefined; });
+        tracker.interruptRollback = this.trackWrite(write);
+        return write;
+    }
+    canRetrySteer(request) {
+        return request.state === "rejected" && !!request.failure?.retryable && !request.failure.requires_reconcile &&
+            (request.reclaimable ?? request.failure.code === "INTERACTION_PENDING");
+    }
+    settleSteer(job, requestId, request) {
+        const key = JSON.stringify([job.jobId, requestId, request.attemptId]);
+        const settlement = { job, requestId, request };
+        this.steerSettlements.set(key, settlement);
+        return this.persistSteer(key, settlement);
+    }
+    persistSteer(key, settlement) {
+        if (settlement.write)
+            return settlement.write;
+        const { job, requestId, request } = settlement;
+        const write = this.store.mutate((state) => {
+            const requests = this.currentAttempt(state, job)?.steer;
+            const current = ownValue(requests, requestId);
+            if (!requests || !current || current.hash !== request.hash || current.attemptId !== request.attemptId)
+                return false;
+            if (isDeepStrictEqual(current, request)) {
+                this.store.syncDir();
+                return false;
+            }
+            requests[requestId] = request;
+            return true;
+        }, Boolean).then(() => {
+            if (this.steerSettlements.get(key) === settlement)
+                this.steerSettlements.delete(key);
+        }).catch((error) => {
+            throw new OrchestratorError("STORAGE_UNAVAILABLE", error.message, true, request.state !== "rejected", job.jobId);
+        }).finally(() => { settlement.write = undefined; });
+        settlement.write = this.trackWrite(write);
+        return write;
+    }
+    async steer(input) {
+        if (!validProtocolId(input.expectedTurnId) || !validProtocolId(input.requestId)) {
+            throw new OrchestratorError("INVALID_ARGUMENT", "expected_turn_id and request_id must be nonblank IDs without surrounding whitespace");
         }
-        const params = {
-            threadId: existing.threadId,
-            ephemeral: false,
+        this.ownedJob(input.conversationId, input.jobId);
+        await this.recoverJob(input.jobId);
+        const job = this.ownedJob(input.conversationId, input.jobId);
+        const hash = payloadHash([input.expectedTurnId, input.prompt]);
+        const request = Object.hasOwn(job.steer ?? {}, input.requestId) ? job.steer[input.requestId] : undefined;
+        if (request) {
+            if (request.hash !== hash)
+                throw new OrchestratorError("IDEMPOTENCY_CONFLICT", "Steer request ID has a different payload", false, false, job.jobId);
+            if (request.state === "accepted") {
+                this.syncSnapshot(job.jobId);
+                return { job_id: job.jobId, turnId: input.expectedTurnId };
+            }
+            if (!this.canRetrySteer(request)) {
+                if (request.failure) {
+                    this.syncSnapshot(job.jobId);
+                    throw storedError(request.failure);
+                }
+                throw this.dispatchUnknown(job.jobId, "Steer has already been attempted");
+            }
+        }
+        const tracker = this.trackers.get(job.jobId);
+        const check = () => {
+            if (this.stopping || !tracker || tracker.sealed || tracker.cancelling || tracker.transport !== this.transport ||
+                tracker.turnId !== input.expectedTurnId || job.kind === "review") {
+                throw new OrchestratorError("TURN_NOT_ACTIVE", "Expected turn is not active and steerable", false, false, job.jobId);
+            }
+            if ([...this.interactions.values()].some((entry) => entry.tracker === tracker)) {
+                throw new OrchestratorError("INTERACTION_PENDING", "Resolve the active interaction before steering", true, false, job.jobId).beforeWrite();
+            }
+            if (this.unsupportedSteerGeneration === tracker.transport.generation) {
+                throw new OrchestratorError("UNSUPPORTED_CAPABILITY", "App Server does not support turn/steer", false, false, job.jobId);
+            }
+            return tracker;
         };
-        const forked = await this.sendRpc("thread/fork", params);
-        this.loadedThreads.add(forked.thread.id);
-        this.threadToContext.set(forked.thread.id, { conversationId, role });
-        const nextSlot = {
-            ...existing,
-            threadId: forked.thread.id,
-            updatedAt: new Date().toISOString(),
+        const active = check();
+        const attemptId = randomUUID();
+        const intent = { attemptId, hash };
+        const claimed = await this.store.mutate((state) => {
+            const current = this.currentAttempt(state, job);
+            if (current?.phase !== "running")
+                throw new OrchestratorError("TURN_NOT_ACTIVE", "Turn ended before steer");
+            const requests = current.steer ??= {};
+            const previous = ownValue(requests, input.requestId);
+            if (previous && (previous.hash !== hash || !this.canRetrySteer(previous)))
+                return false;
+            Object.defineProperty(requests, input.requestId, {
+                value: { ...intent, state: "pending" }, enumerable: true, writable: true, configurable: true,
+            });
+            return true;
+        }, Boolean).catch(async (error) => {
+            if (error instanceof OrchestratorError && error.code === "STORAGE_UNAVAILABLE") {
+                const failure = new OrchestratorError(error.code, error.message, true, false, job.jobId);
+                await this.settleSteer(job, input.requestId, { ...intent, state: "rejected", reclaimable: true, failure: failure.describe() });
+                throw failure;
+            }
+            throw error;
+        });
+        if (!claimed)
+            return this.steer(input);
+        let result;
+        try {
+            check();
+            const params = {
+                threadId: active.slot.threadId, expectedTurnId: input.expectedTurnId, clientUserMessageId: input.requestId,
+                input: [{ type: "text", text: input.prompt, text_elements: [] }],
+            };
+            result = await active.transport.request("turn/steer", params, {
+                mutation: true, jobId: job.jobId, beforeWrite: check,
+            });
+            if (!validProtocolId(result?.turnId))
+                throw new UnverifiedThreadError("Steer response returned an invalid turn ID");
+            if (result.turnId !== input.expectedTurnId)
+                throw this.dispatchUnknown(job.jobId, "Steer response returned an unexpected turn ID");
+        }
+        catch (error) {
+            let failure = error instanceof OrchestratorError ? error : this.dispatchUnknown(job.jobId, String(error));
+            if (failure.rpcCode === -32601) {
+                if (this.transport === active.transport)
+                    this.unsupportedSteerGeneration = active.transport.generation;
+                failure = new OrchestratorError("UNSUPPORTED_CAPABILITY", "App Server does not support turn/steer", false, false, job.jobId);
+            }
+            else if (failure.rpcCode === -32602 && /turn.*(?:not active|mismatch|changed)|no active turn/i.test(failure.message)) {
+                failure = new OrchestratorError("TURN_NOT_ACTIVE", failure.message, false, false, job.jobId);
+            }
+            const reclaimable = failure.definitelyUnsent && failure.retryable &&
+                ["INTERACTION_PENDING", "RPC_TIMEOUT", "BACKPRESSURE"].includes(failure.code);
+            await this.settleSteer(job, input.requestId, {
+                ...intent, state: failure.requires_reconcile ? "pending" : "rejected", reclaimable, failure: failure.describe(),
+            });
+            throw failure;
+        }
+        await this.settleSteer(job, input.requestId, { ...intent, state: "accepted" });
+        return { job_id: job.jobId, turnId: result.turnId };
+    }
+    assertNoBindingChange(state, conversationId, role, ids, exceptOpId) {
+        const changing = Object.entries(state.jobs?.bindingChanges ?? {}).some(([opId, change]) => opId !== exceptOpId && ((change.conversationId === conversationId && (!role || change.role === role)) ||
+            change.threadIds.some((id) => ids.some((other) => sameThreadId(id, other)))));
+        if (changing)
+            throw new OrchestratorError("THREAD_BUSY", "A thread binding change is in progress");
+    }
+    assertBindingWorkspaceIdle(state, cwds, exceptOpId) {
+        for (const [opId, change] of Object.entries(state.jobs?.bindingChanges ?? {})) {
+            if (opId === exceptOpId)
+                continue;
+            if (change.workspaceScopeUnresolved) {
+                throw new OrchestratorError("WORKSPACE_BUSY", "A fork has an unresolved writable workspace scope", true);
+            }
+            const workspaces = mergeWorkspaces(change.writableCwds, change.writableCwd ? [change.writableCwd] : undefined);
+            if (workspacesOverlap(workspaces, cwds))
+                throw new OrchestratorError("WORKSPACE_BUSY", "A binding change reserves an overlapping writable workspace");
+        }
+    }
+    assertJobBindingAvailable(state, job, threadId) {
+        this.assertNoBindingChange(state, job.conversationId, job.role, threadId ? [threadId] : []);
+        if (job.writeCapable)
+            this.assertWritableWorkspaceIdle(state, mergeWorkspaces([job.canonicalCwd], job.writableCwds), job.jobId);
+    }
+    guardWrite(check) {
+        return (write) => this.store.locked(() => {
+            check(this.store.read());
+            // A prior rename may be visible even if the writer lost its directory-sync acknowledgement.
+            this.store.syncDir();
+            write();
+        }, { deferReleaseError: true });
+    }
+    assertWritableWorkspaceIdle(state, cwds, exceptJobId, exceptOpId) {
+        const owner = Object.values(jobs(state)).find((entry) => entry.jobId !== exceptJobId && reserved(entry) &&
+            (entry.workspaceScopeUnresolved || (entry.writeCapable && workspacesOverlap([entry.canonicalCwd, ...(entry.writableCwds ?? [])], cwds))));
+        if (owner)
+            throw busy(owner, "WORKSPACE_BUSY");
+        this.assertBindingWorkspaceIdle(state, cwds, exceptOpId);
+    }
+    assertForkWorkspaceIdle(state, source, exceptOpId) {
+        const active = Object.values(jobs(state)).find((job) => reserved(job) && (job.workspaceScopeUnresolved ||
+            (job.writeCapable && job.phase !== "preparing")));
+        if (active)
+            throw new OrchestratorError("WORKSPACE_BUSY", "Cannot fork with an unknown workspace scope while a writable job may be active", true, false, active.jobId);
+        if (Object.entries(state.jobs?.bindingChanges ?? {}).some(([id, claim]) => id !== exceptOpId &&
+            (claim.workspaceScopeUnresolved || claim.writableCwd || claim.writableCwds?.length))) {
+            throw new OrchestratorError("WORKSPACE_BUSY", "Cannot fork while another binding change may have an active writable child", true);
+        }
+        const cwds = mergeWorkspaces([source.cwd], source.writableCwds);
+        if (source.sandbox === "read-only")
+            this.assertBindingWorkspaceIdle(state, cwds, exceptOpId);
+        else
+            this.assertWritableWorkspaceIdle(state, cwds, undefined, exceptOpId);
+    }
+    assertBindingIdle(state, conversationId, role, threadId, exceptOpId) {
+        const roles = ownValue(state.conversations, conversationId)?.roles;
+        const slots = role ? [ownValue(roles, role)] : Object.values(roles ?? {});
+        const ids = slots.flatMap((slot) => slot ? [slot.threadId] : []);
+        if (threadId)
+            ids.push(threadId);
+        this.assertNoBindingChange(state, conversationId, role, ids, exceptOpId);
+        const active = Object.values(jobs(state)).find((entry) => {
+            const id = entry.threadId;
+            return reserved(entry) && ((entry.conversationId === conversationId && (!role || entry.role === role)) ||
+                (id && ids.some((other) => sameThreadId(id, other))));
+        });
+        if (active)
+            throw busy(active);
+    }
+    assertThreadUnbound(state, conversationId, role, threadId) {
+        for (const [id, conv] of Object.entries(state.conversations)) {
+            for (const [key, slot] of Object.entries(conv.roles)) {
+                if (sameThreadId(slot.threadId, threadId) && (id !== conversationId || key !== role)) {
+                    throw new OrchestratorError("THREAD_ALREADY_BOUND", "Thread is bound to another conversation or role");
+                }
+            }
+        }
+    }
+    async flushBindings(conversationId) {
+        for (const recovery of this.bindingRecoveries.values()) {
+            if (!recovery.committed && (conversationId === undefined || recovery.conversationId === conversationId)) {
+                await this.persistBinding(recovery);
+            }
+        }
+    }
+    // Hold the source slot and target ID across the RPCs without holding the snapshot lock.
+    changeBinding(input, deadline, resolveBinding) {
+        const { action, conversationId, role, cwd, threadId, requestId } = input;
+        if (requestId !== undefined && !validProtocolId(requestId)) {
+            throw new OrchestratorError("INVALID_ARGUMENT", "request_id must be a nonblank ID without surrounding whitespace");
+        }
+        const recovery = {
+            opId: randomUUID(), action, conversationId, role, requestId,
+            payloadHash: payloadHash({ action, conversationId, role, cwd, threadId }),
         };
-        conv.roles[role] = nextSlot;
-        conv.updatedAt = new Date().toISOString();
-        saveState(state);
-        return nextSlot;
+        const key = requestId === undefined ? JSON.stringify([conversationId, role, null]) :
+            JSON.stringify([conversationId, requestId]);
+        const active = this.bindingCalls.get(key);
+        if (active) {
+            if (requestId === undefined)
+                throw new OrchestratorError("THREAD_BUSY", "A thread binding change is in progress");
+            this.checkBindingPayload(recovery, active.payloadHash);
+            return active.work;
+        }
+        const work = this.runBindingChange(recovery, resolveBinding, threadId, deadline).finally(() => {
+            this.bindingCalls.delete(key);
+            this.dispatches.delete(work);
+        });
+        this.bindingCalls.set(key, { payloadHash: recovery.payloadHash, work });
+        this.dispatches.add(work);
+        return work;
+    }
+    checkBindingPayload(recovery, previousHash) {
+        if (previousHash !== recovery.payloadHash) {
+            throw new OrchestratorError("IDEMPOTENCY_CONFLICT", "Binding request ID has a different payload");
+        }
+    }
+    bindingResult(resolution) {
+        if (resolution.status === "failed")
+            throw storedError(resolution.error);
+        return resolution.result;
+    }
+    replayBinding(recovery, outcome) {
+        this.checkBindingPayload(recovery, outcome.payloadHash);
+        this.syncSnapshot();
+        return this.bindingResult(outcome);
+    }
+    replayBindingReconciliation(reconciliation) {
+        this.syncSnapshot();
+        throw storedError(reconciliation.error);
+    }
+    findBindingRequest(state, conversationId, requestId) {
+        const matches = (item) => item.conversationId === conversationId && item.requestId === requestId;
+        const outcome = Object.values(state.jobs?.bindingOutcomes ?? {}).find(matches);
+        if (outcome)
+            return { opId: outcome.opId, payloadHash: outcome.payloadHash, outcome };
+        const active = Object.entries(state.jobs?.bindingChanges ?? {}).find(([, claim]) => matches(claim));
+        if (active)
+            return { opId: active[0], payloadHash: active[1].payloadHash };
+    }
+    claimBinding(recovery, targetThreadId) {
+        const { opId, conversationId, role, requestId, payloadHash } = recovery;
+        let reserved = false;
+        return this.store.mutate((state) => {
+            const outcomes = state.jobs?.bindingOutcomes;
+            const source = ownValue(ownValue(state.conversations, conversationId)?.roles, role);
+            if (requestId !== undefined) {
+                const previous = this.findBindingRequest(state, conversationId, requestId);
+                if (previous?.outcome)
+                    return { kind: "result", result: this.replayBinding(recovery, previous.outcome) };
+                if (previous) {
+                    this.checkBindingPayload(recovery, previous.payloadHash);
+                    return { kind: "join", opId: previous.opId };
+                }
+            }
+            else {
+                for (const previous of this.bindingRecoveries.values()) {
+                    if (!previous.committed || previous.conversationId !== conversationId || previous.role !== role)
+                        continue;
+                    const outcome = ownValue(outcomes, previous.opId);
+                    // An unkeyed retry can reuse its earlier result while that binding still holds.
+                    if (outcome && outcome.status !== "failed" && outcome.payloadHash === payloadHash && sameThreadId(source?.threadId, outcome.result.threadId)) {
+                        this.syncSnapshot();
+                        this.bindingRecoveries.delete(previous.opId);
+                        return { kind: "result", result: outcome.result };
+                    }
+                    this.bindingRecoveries.delete(previous.opId);
+                }
+            }
+            if (this.stopping)
+                throw new OrchestratorError("TRANSPORT_LOST", "MCP server is shutting down", true);
+            const threadId = targetThreadId ?? source?.threadId;
+            if (threadId)
+                this.assertThreadUnbound(state, conversationId, role, threadId);
+            this.assertBindingIdle(state, conversationId, role, targetThreadId);
+            const threadIds = [source?.threadId, targetThreadId].filter((value) => value !== undefined);
+            const change = { conversationId, role, threadIds, owner: this.store.owner };
+            if (recovery.action === "attach")
+                change.workspaceScopeUnresolved = true;
+            if (recovery.action === "fork" && source) {
+                this.assertForkWorkspaceIdle(state, source);
+                if (source.sandbox !== "read-only") {
+                    change.writableCwds = mergeWorkspaces([canonicalWorkspace(source.cwd)], source.writableCwds);
+                }
+                // Until the reply describes the child, its writable roots may be outside the requested cwd.
+                change.workspaceScopeUnresolved = true;
+            }
+            if (requestId !== undefined) {
+                change.requestId = requestId;
+                change.payloadHash = payloadHash;
+            }
+            const snapshot = state.jobs ??= { version: 1, entries: {} };
+            (snapshot.bindingChanges ??= {})[opId] = change;
+            reserved = true;
+            return { kind: "start", conv: getOrCreateConversation(state, conversationId), source };
+        }, (value) => value.kind === "start").catch((error) => {
+            if (reserved && error instanceof OrchestratorError && error.code === "STORAGE_UNAVAILABLE") {
+                this.bindingRecoveries.set(opId, recovery);
+            }
+            throw error;
+        });
+    }
+    async waitForBinding(recovery, opId, deadline) {
+        while (!this.stopping) {
+            const snapshot = this.store.read().jobs;
+            const outcome = ownValue(snapshot?.bindingOutcomes, opId);
+            if (outcome)
+                return this.replayBinding(recovery, outcome);
+            const claim = ownValue(snapshot?.bindingChanges, opId);
+            if (!claim)
+                return;
+            if (claim.reconciliation)
+                this.replayBindingReconciliation(claim.reconciliation);
+            if (!isProcessAlive(claim.owner.pid)) {
+                // The owner may have committed and then exited between the read and the liveness check.
+                const latest = this.store.read().jobs;
+                const committed = ownValue(latest?.bindingOutcomes, opId);
+                if (committed)
+                    return this.replayBinding(recovery, committed);
+                const retained = ownValue(latest?.bindingChanges, opId);
+                if (!retained)
+                    return;
+                if (retained.reconciliation)
+                    this.replayBindingReconciliation(retained.reconciliation);
+                this.syncSnapshot();
+                throw new OrchestratorError("DISPATCH_UNKNOWN", "Binding owner exited before recording the outcome", false, true);
+            }
+            const remaining = deadline - performance.now();
+            if (remaining <= 0)
+                break;
+            await delay(Math.min(remaining, 50));
+        }
+        if (this.stopping)
+            throw new OrchestratorError("TRANSPORT_LOST", "MCP server is shutting down", true);
+        throw new OrchestratorError("THREAD_BUSY", "A thread binding change is still in progress", true);
+    }
+    async runBindingChange(recovery, resolveBinding, targetThreadId, deadline) {
+        const { conversationId, requestId } = recovery;
+        if (requestId !== undefined) {
+            const previous = this.findBindingRequest(this.store.read(), conversationId, requestId);
+            if (previous)
+                this.checkBindingPayload(recovery, previous.payloadHash);
+        }
+        await this.flushRecovery(conversationId);
+        await this.flushBindings();
+        let decision = await this.claimBinding(recovery, targetThreadId);
+        while (decision.kind === "join") {
+            const joined = await this.waitForBinding(recovery, decision.opId, deadline);
+            if (joined)
+                return joined;
+            if (performance.now() >= deadline)
+                throw new OrchestratorError("THREAD_BUSY", "Binding wait deadline elapsed", true);
+            decision = await this.claimBinding(recovery, targetThreadId);
+        }
+        if (decision.kind === "result")
+            return decision.result;
+        recovery.sourceThreadId = decision.source?.threadId;
+        try {
+            recovery.resolution = await resolveBinding(decision.conv, decision.source, recovery.opId);
+        }
+        catch (error) {
+            if (error instanceof OrchestratorError && error.requires_reconcile) {
+                const { code, message, retryable } = error;
+                recovery.reconciliation = { error: { code, message, retryable, requires_reconcile: true } };
+                if (error instanceof UnverifiedThreadError) {
+                    if (validProtocolId(error.threadId)) {
+                        if (recovery.action === "fork")
+                            recovery.reconciliation.createdThreadId = error.threadId;
+                        else
+                            recovery.reconciliation.observedThreadId = error.threadId;
+                    }
+                    recovery.workspaceScope = error.workspaceScope;
+                }
+            }
+            await this.persistBinding(recovery);
+            throw error;
+        }
+        await this.persistBinding(recovery);
+        return this.bindingResult(recovery.resolution);
+    }
+    persistBinding(recovery) {
+        if (recovery.write)
+            return recovery.write;
+        if (recovery.committed)
+            return Promise.resolve();
+        const { opId, action, conversationId, role, requestId, payloadHash, resolution, reconciliation, workspaceScope } = recovery;
+        const slot = resolution?.status !== "failed" ? resolution?.result : undefined;
+        let canReplayUnkeyed = false;
+        const write = this.store.mutate((state) => {
+            const snapshot = state.jobs;
+            const changes = snapshot?.bindingChanges;
+            const claim = ownValue(changes, opId);
+            const outcome = ownValue(snapshot?.bindingOutcomes, opId);
+            const latest = ownValue(state.conversations, conversationId);
+            if (outcome) {
+                if (outcome.conversationId !== conversationId || outcome.role !== role || outcome.action !== action ||
+                    outcome.requestId !== requestId || outcome.payloadHash !== payloadHash ||
+                    (slot && (outcome.status === "failed" || !sameThreadId(outcome.result.threadId, slot.threadId))) ||
+                    (resolution?.status === "failed" && (outcome.status !== "failed" || outcome.createdThreadId !== resolution.createdThreadId))) {
+                    throw new OrchestratorError("STORAGE_UNAVAILABLE", "Binding outcome identity changed");
+                }
+                this.store.syncDir();
+                canReplayUnkeyed = outcome.status !== "failed" && sameThreadId(ownValue(latest?.roles, role)?.threadId, outcome.result.threadId);
+                return false;
+            }
+            if (!claim) {
+                if (resolution || reconciliation)
+                    throw new OrchestratorError("STORAGE_UNAVAILABLE", "Binding reservation was lost");
+                this.store.syncDir();
+                return false;
+            }
+            if (claim.owner.instanceId !== this.store.owner.instanceId || claim.conversationId !== conversationId || claim.role !== role ||
+                claim.requestId !== requestId || (requestId !== undefined && claim.payloadHash !== payloadHash)) {
+                throw new OrchestratorError("STORAGE_UNAVAILABLE", "Binding reservation ownership changed");
+            }
+            if (reconciliation) {
+                const workspaces = mergeWorkspaces(claim.writableCwds, workspaceScope?.writableCwds);
+                const unresolved = workspaceScope ? !workspaceScope.complete : !!claim.workspaceScopeUnresolved;
+                if (isDeepStrictEqual(claim.reconciliation, reconciliation) &&
+                    !!claim.workspaceScopeUnresolved === unresolved &&
+                    isDeepStrictEqual(claim.writableCwds, workspaces.length ? workspaces : undefined)) {
+                    this.store.syncDir();
+                    return false;
+                }
+                claim.reconciliation = reconciliation;
+                if (workspaces.length)
+                    claim.writableCwds = workspaces;
+                claim.workspaceScopeUnresolved = unresolved ? true : undefined;
+                const id = reconciliation.createdThreadId ?? reconciliation.observedThreadId;
+                if (id && !claim.threadIds.includes(id)) {
+                    claim.threadIds.push(id);
+                }
+                return true;
+            }
+            if (slot) {
+                if (!latest)
+                    throw new OrchestratorError("STORAGE_UNAVAILABLE", "Binding conversation was lost");
+                const current = ownValue(latest.roles, role);
+                try {
+                    if (current?.threadId !== recovery.sourceThreadId && !sameThreadId(current?.threadId, recovery.sourceThreadId)) {
+                        throw new OrchestratorError("THREAD_BUSY", "Role binding changed before recording the result");
+                    }
+                    checkWorkspace(slot.cwd, latest, current);
+                    this.assertBindingIdle(state, conversationId, role, slot.threadId, opId);
+                    if (slot.sandbox !== "read-only")
+                        this.assertBindingWorkspaceIdle(state, mergeWorkspaces([slot.cwd], slot.writableCwds), opId);
+                    this.assertThreadUnbound(state, conversationId, role, slot.threadId);
+                }
+                catch (error) {
+                    if (!(error instanceof OrchestratorError) || !bindingConflicts.has(error.code))
+                        throw error;
+                    // A recovery uses the same atomic conflict settlement as the first commit attempt.
+                    recovery.resolution = action === "fork" ? forkFailure(slot.threadId, error) :
+                        { status: "failed", error: new OrchestratorError(error.code, error.message).describe() };
+                }
+                if (recovery.resolution?.status !== "failed") {
+                    latest.roles = { ...latest.roles, [role]: slot };
+                    latest.cwd ||= slot.cwd;
+                    latest.pendingInteractions = latest.pendingInteractions.filter((item) => item.role !== role);
+                    latest.updatedAt = slot.updatedAt;
+                    canReplayUnkeyed = true;
+                }
+            }
+            if (recovery.resolution) {
+                (snapshot.bindingOutcomes ??= {})[opId] = {
+                    opId, action, conversationId, role, requestId, payloadHash, ...recovery.resolution, committedAt: new Date().toISOString(),
+                };
+            }
+            delete changes[opId];
+            return true;
+        }, Boolean).then(() => {
+            if (this.bindingRecoveries.get(opId) !== recovery)
+                return;
+            if (slot && requestId === undefined && canReplayUnkeyed)
+                recovery.committed = true;
+            else
+                this.bindingRecoveries.delete(opId);
+        }).catch((error) => {
+            if (error instanceof OrchestratorError && error.code === "STORAGE_UNAVAILABLE") {
+                this.bindingRecoveries.set(opId, recovery);
+                if (reconciliation)
+                    throw new OrchestratorError(error.code, error.message, true, true);
+            }
+            throw error;
+        }).finally(() => { recovery.write = undefined; });
+        recovery.write = this.trackWrite(write);
+        return write;
+    }
+    async forkRoleThread(conversationId, role, cwd, requestId) {
+        const deadline = performance.now() + PRE_WAIT_MS;
+        return this.changeBinding({ action: "fork", conversationId, role, cwd, requestId }, deadline, async (conv, source, opId) => {
+            if (!source)
+                throw new OrchestratorError("INVALID_ARGUMENT", "No existing thread to fork for role " + role);
+            const canonical = checkWorkspace(cwd ?? source.cwd, conv, source);
+            const transport = await this.ensureStarted(deadline);
+            let response;
+            try {
+                response = await transport.request("thread/fork", {
+                    threadId: source.threadId, ...resumeSettings(source, canonical), ephemeral: false, deferGoalContinuation: true,
+                }, { deadline, mutation: true, aroundWrite: this.guardWrite((state) => {
+                        this.assertBindingIdle(state, conversationId, role, source.threadId, opId);
+                        this.assertForkWorkspaceIdle(state, source, opId);
+                    }) });
+            }
+            catch (error) {
+                if (error instanceof OrchestratorError) {
+                    if (error.definitelyUnsent || error.requires_reconcile)
+                        throw error;
+                    if (error.rpcCode !== undefined && preExecutionRpcErrors.has(error.rpcCode)) {
+                        return { status: "failed", error: error.describe() };
+                    }
+                }
+                throw new UnverifiedThreadError(error instanceof Error ? error.message : String(error));
+            }
+            const id = response?.thread?.id;
+            const scope = threadWorkspaces(response, canonical, source.sandbox);
+            const uncertain = (message, createdThreadId) => new UnverifiedThreadError(message, scope, createdThreadId);
+            if (sameThreadId(id, source.threadId))
+                throw uncertain("Fork returned the source thread");
+            if (!validProtocolId(id) || !threadUuidV7.test(id)) {
+                throw uncertain("Fork response omitted a valid UUIDv7 child thread ID");
+            }
+            const childId = id.toLowerCase();
+            const parent = response.thread.forkedFromId;
+            if (parent != null && !sameThreadId(parent, source.threadId)) {
+                throw uncertain("Forked thread reported a different parent", childId);
+            }
+            if (!isStartableStatus(response.thread.status?.type)) {
+                throw uncertain("Forked thread has no verifiable idle status", childId);
+            }
+            if (!scope.complete)
+                throw uncertain("Forked thread has an unverifiable workspace scope", childId);
+            try {
+                checkThread(response, childId, canonical, source);
+            }
+            catch (error) {
+                return forkFailure(childId, error);
+            }
+            return { status: "completed", result: { ...source, threadId: childId, cwd: canonical, bindingRevision: randomUUID(),
+                    writableCwds: scope.writableCwds, updatedAt: new Date().toISOString() } };
+        });
     }
     async attachRoleThread(input) {
-        await this.ensureStarted();
-        const config = loadConfig();
-        const roleCfg = config.roles[input.role] || config.roles.dev;
-        const resumeParams = {
-            threadId: input.threadId,
-        };
-        const resumed = await this.sendRpc("thread/resume", resumeParams);
-        const resolvedThreadId = resumed.thread?.id || input.threadId;
-        this.loadedThreads.add(resolvedThreadId);
-        this.threadToContext.set(resolvedThreadId, {
-            conversationId: input.conversationId,
-            role: input.role,
+        if (!validProtocolId(input.threadId))
+            throw new OrchestratorError("INVALID_ARGUMENT", "thread_id must be a nonblank ID without surrounding whitespace");
+        const deadline = performance.now() + PRE_WAIT_MS;
+        return this.changeBinding({ ...input, action: "attach" }, deadline, async (conv, source, opId) => {
+            const role = ownValue(loadConfig().roles, input.role);
+            if (!role)
+                throw new OrchestratorError("INVALID_ARGUMENT", "Unknown role " + input.role);
+            const expectedCwd = input.cwd ?? source?.cwd ?? conv.cwd;
+            const expected = expectedCwd ? checkWorkspace(expectedCwd, conv, source) : undefined;
+            const transport = await this.ensureStarted(deadline);
+            const params = { threadId: input.threadId };
+            const read = await transport.request("thread/read", { ...params, includeTurns: false }, { deadline });
+            const readId = read?.thread?.id;
+            if (!sameThreadId(readId, input.threadId)) {
+                throw new UnverifiedThreadError("Invalid target thread ID", undefined, readId);
+            }
+            const readStatus = read.thread.status?.type;
+            if (!isStartableStatus(readStatus)) {
+                // A metadata-only read does not attest the sandbox of an already-active thread.
+                const scope = threadWorkspaces(read, expected, "danger-full-access", true);
+                throw new UnverifiedThreadError(readStatus === "active" ? "Target thread is active" : "Target thread has no verifiable idle status", scope, readId, readStatus === "active" ? "THREAD_BUSY" : "PROTOCOL_ERROR");
+            }
+            const readScope = threadWorkspaces(read, expected, role.sandbox, true);
+            if (!readScope.complete)
+                throw new UnverifiedThreadError("Target thread has an unverifiable workspace scope", readScope, readId);
+            const canonical = checkWorkspace(read.thread.cwd, conv, source);
+            if (expected && !samePath(canonical, expected))
+                throw new OrchestratorError("WORKSPACE_MISMATCH", "Target thread has a different workspace");
+            const resumed = await transport.request("thread/resume", { ...params, excludeTurns: true }, {
+                deadline, mutation: true, aroundWrite: this.guardWrite((state) => {
+                    this.assertBindingIdle(state, input.conversationId, input.role, input.threadId, opId);
+                    if (role.sandbox !== "read-only") {
+                        this.assertBindingWorkspaceIdle(state, readScope.writableCwds, opId);
+                        if (Object.values(jobs(state)).some((job) => reserved(job) && job.workspaceScopeUnresolved)) {
+                            throw new OrchestratorError("WORKSPACE_BUSY", "A job has an unresolved writable workspace scope", true);
+                        }
+                    }
+                }),
+            }).catch(unverifiedResume);
+            const resumedId = resumed?.thread?.id;
+            if (!sameThreadId(resumedId, input.threadId))
+                throw new UnverifiedThreadError("Resume returned an invalid or different thread ID", undefined, resumedId);
+            const resumedScope = threadWorkspaces(resumed, canonical, role.sandbox);
+            const writableCwds = mergeWorkspaces(readScope.writableCwds, resumedScope.writableCwds);
+            const scope = { complete: resumedScope.complete, writableCwds };
+            const resumedStatus = resumed.thread.status?.type;
+            if (!isStartableStatus(resumedStatus)) {
+                throw new UnverifiedThreadError(resumedStatus === "active" ? "Target thread became active during resume" : "Resumed thread has no verifiable idle status", scope, resumedId, resumedStatus === "active" ? "THREAD_BUSY" : "PROTOCOL_ERROR");
+            }
+            if (!resumedScope.complete) {
+                throw new UnverifiedThreadError("Resumed thread has an unverifiable workspace scope", scope, resumedId);
+            }
+            checkThread(resumed, input.threadId, canonical, role);
+            return { status: "completed", result: roleSlot(input.role, {
+                    ...role, reasoningEffort: resumed.reasoningEffort, threadId: input.threadId, cwd: canonical, writableCwds,
+                }) };
         });
-        const sandboxType = resumed.sandbox && typeof resumed.sandbox === "object" && "type" in resumed.sandbox
-            ? resumed.sandbox.type
-            : "";
-        const resolvedSandbox = sandboxType === "readOnly"
-            ? "read-only"
-            : sandboxType === "workspaceWrite"
-                ? "workspace-write"
-                : sandboxType === "dangerFullAccess"
-                    ? "danger-full-access"
-                    : roleCfg.sandbox;
-        const resolvedApproval = typeof resumed.approvalPolicy === "string"
-            ? resumed.approvalPolicy
-            : roleCfg.approvalPolicy;
-        const state = loadState();
-        const conv = getOrCreateConversation(state, input.conversationId);
-        const slot = {
-            role: input.role,
-            threadId: resolvedThreadId,
-            model: resumed.model || roleCfg.model,
-            reasoningEffort: resumed.reasoningEffort ?? roleCfg.reasoningEffort ?? null,
-            sandbox: resolvedSandbox,
-            approvalPolicy: resolvedApproval,
-            cwd: resumed.cwd || input.cwd || conv.cwd || process.cwd(),
-            turnCount: 0,
-            compactedCount: 0,
-            lastUsage: null,
-            totalInputTokens: 0,
-            totalCachedInputTokens: 0,
-            totalOutputTokens: 0,
-            updatedAt: new Date().toISOString(),
-        };
-        conv.cwd = conv.cwd || slot.cwd;
-        conv.roles[input.role] = slot;
-        conv.pendingInteractions = conv.pendingInteractions.filter((item) => item.role !== input.role);
-        conv.updatedAt = new Date().toISOString();
-        saveState(state);
-        return slot;
     }
 }

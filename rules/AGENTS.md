@@ -1,5 +1,6 @@
 # Codex Orchestrator Rule
 
-- When the user asks to develop, analyze, fix, or review code via Codex (or when Codex delegation is enabled for the current session/workspace), ALWAYS read and follow the `codex-orchestrator` skill first.
-- Never bypass Codex by directly editing workspace source files when Codex mode is active; delegate implementation to `codex_turn(role="dev")` and code review to `codex_review` or `codex_turn(role="review")`.
-- You may read small files directly only for verification/spot-checking when needed; keep deep codebase exploration in Codex so its prompt cache stays warm.
+- Read the codex-orchestrator Skill before delegating analysis, implementation, or review through Codex. When delegation is active, route workspace edits through the Dev role and use the separate Review role for independent review.
+- Pass the current `conversation_id` to scoped tools. Keep the `job_id` and `request_id` so retries and result reads refer to the original job.
+- Follow `THREAD_BUSY` and `WORKSPACE_BUSY` in the owning Antigravity window with `codex_session(action="wait")` or `codex_result`. Use `codex_steer` only for an explicitly selected active turn. For uncertain dispatch, preserve the reservation and reconcile the original execution. A quiet wait slice calls for another wait.
+- Interrupt only on the user's request and wait for terminal evidence. Reset requires the user's confirmation and `confirm_reset: true` for an idle binding.

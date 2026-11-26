@@ -1,9 +1,11 @@
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import { samePath } from "./filesystem-path.js";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { CodexAppServerClient } from "./app-server-client.js";
-import { cleanupDeadPendingInteractions, getConfigPath, getOrCreateConversation, getStatePath, isCodexEnabled, loadConfig, loadState, saveConfig, saveState, } from "./config.js";
-const client = new CodexAppServerClient();
+import { OrchestratorError } from "./app-server-transport.js";
+import { answerableInteractions, canonicalWorkspace, isApprovalPolicy, isRecord, isSandboxMode, ownValue, pruneDeadPendingInteractions, getConfigPath, getOrCreateConversation, getStatePath, isCodexEnabled, loadConfig, saveConfig, } from "./config.js";
+const serverClient = new CodexAppServerClient();
 const TOOLS = [
     {
         name: "codex_turn",
@@ -15,6 +17,7 @@ const TOOLS = [
                     type: "string",
                     description: "Antigravity conversationId (auto-enforced by PreToolUse hook).",
                 },
+                request_id: { type: "string", description: "Reuse this ID when retrying the same submission." },
                 prompt: {
                     type: "string",
                     description: "Incremental instruction to append to the role's Codex thread.",
@@ -33,7 +36,7 @@ const TOOLS = [
                     description: "Wait timeout for this slice before returning status=running (default: 60s, hard-capped at 90s to stay safely under host MCP 3m timeout).",
                 },
             },
-            required: ["prompt"],
+            required: ["conversation_id", "prompt"],
         },
     },
     {
@@ -43,6 +46,7 @@ const TOOLS = [
             type: "object",
             properties: {
                 conversation_id: { type: "string" },
+                request_id: { type: "string", description: "Reuse this ID when retrying the same submission." },
                 target_type: {
                     type: "string",
                     enum: ["uncommittedChanges", "baseBranch", "commit", "custom"],
@@ -57,7 +61,7 @@ const TOOLS = [
                     description: "Wait slice timeout in seconds (default 60s, hard-capped at 90s).",
                 },
             },
-            required: ["target_type"],
+            required: ["conversation_id", "target_type"],
         },
     },
     {
@@ -76,7 +80,7 @@ const TOOLS = [
                     description: "Wait slice timeout in seconds (default 60s, hard-capped at 90s).",
                 },
             },
-            required: ["interaction_id", "response"],
+            required: ["conversation_id", "interaction_id", "response"],
         },
     },
     {
@@ -94,6 +98,9 @@ const TOOLS = [
                     type: "string",
                     description: "Target role for wait/interrupt/attach/fork/reset (optional for reset to clear all).",
                 },
+                confirm_reset: { type: "boolean", description: "Set true after the user confirms the binding reset." },
+                job_id: { type: "string", description: "Select a job explicitly for wait or interrupt." },
+                request_id: { type: "string", description: "Reuse the same ID and arguments to retry a fork or attach." },
                 thread_id: {
                     type: "string",
                     description: "Existing persisted Codex threadId to bind when action=attach.",
@@ -104,7 +111,31 @@ const TOOLS = [
                     description: "Wait slice timeout in seconds for action=wait (default 60s, hard-capped at 90s).",
                 },
             },
-            required: ["action"],
+            required: ["conversation_id", "action"],
+        },
+    },
+    {
+        name: "codex_steer",
+        description: "Append a prompt to a specific active turn. Does not start a new turn.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                conversation_id: { type: "string" },
+                job_id: { type: "string" },
+                expected_turn_id: { type: "string" },
+                request_id: { type: "string" },
+                prompt: { type: "string" },
+            },
+            required: ["conversation_id", "job_id", "expected_turn_id", "request_id", "prompt"],
+        },
+    },
+    {
+        name: "codex_result",
+        description: "Read a saved terminal job result without consuming it.",
+        inputSchema: {
+            type: "object",
+            properties: { conversation_id: { type: "string" }, job_id: { type: "string" } },
+            required: ["conversation_id", "job_id"],
         },
     },
     {
@@ -149,16 +180,28 @@ const TOOLS = [
         },
     },
 ];
+let outputClosed = false;
 function writeJsonLine(obj) {
-    process.stdout.write(JSON.stringify(obj) + "\n");
+    if (!outputClosed)
+        process.stdout.write(JSON.stringify(obj) + "\n");
 }
-function resolveConversationId(args) {
-    const id = typeof args.conversation_id === "string" && args.conversation_id.trim()
-        ? args.conversation_id.trim()
-        : process.env.ANTIGRAVITY_CONVERSATION_ID || "default";
-    return id;
+function requiredString(args, key) {
+    const value = args[key];
+    if (typeof value !== "string" || !value.trim())
+        throw new OrchestratorError("INVALID_ARGUMENT", key + " must be non-empty");
+    return value;
 }
-async function resolveModelIdCaseInsensitive(requestedModel) {
+function optionalString(args, key) {
+    return Object.hasOwn(args, key) ? requiredString(args, key) : undefined;
+}
+function explicitConversationId(args) {
+    const value = args.conversation_id;
+    if (typeof value !== "string" || !value.trim() || value.trim() === "default") {
+        throw new OrchestratorError("INVALID_IDENTITY", "A real conversation_id is required");
+    }
+    return value.trim();
+}
+async function resolveModelIdCaseInsensitive(requestedModel, client) {
     try {
         const res = await client.listModels(true);
         const exact = res.data.find((m) => m.model === requestedModel || m.id === requestedModel);
@@ -176,69 +219,92 @@ async function resolveModelIdCaseInsensitive(requestedModel) {
     }
     return { resolved: requestedModel, matchedFromCatalog: false };
 }
-async function handleToolCall(name, args) {
+export async function handleToolCall(name, args, client = serverClient) {
+    const schema = TOOLS.find((tool) => tool.name === name)?.inputSchema;
+    if (!schema)
+        throw new Error("Unknown tool: " + name);
+    const conversationId = Object.hasOwn(schema.properties, "conversation_id") ? explicitConversationId(args) : undefined;
+    if (name === "codex_session" && args.action !== "fork" && args.action !== "attach") {
+        await client.flushRecovery(conversationId);
+    }
+    const config = loadConfig();
+    const state = client.store.read();
     if (name === "codex_turn") {
-        const conversationId = resolveConversationId(args);
-        const prompt = String(args.prompt || "");
-        if (!prompt.trim())
-            throw new Error("prompt must be non-empty");
-        const role = typeof args.role === "string" && args.role.trim() ? args.role.trim() : "dev";
-        const cwd = typeof args.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : undefined;
+        const prompt = requiredString(args, "prompt");
+        const role = optionalString(args, "role")?.trim() ?? "dev";
+        const cwd = optionalString(args, "cwd")?.trim();
         const timeoutSec = typeof args.timeout_sec === "number" ? args.timeout_sec : undefined;
-        return client.runTurn({ conversationId, role, prompt, cwd, timeoutSec });
+        return client.runTurn({ conversationId: conversationId, role, prompt, cwd, timeoutSec, requestId: optionalString(args, "request_id") });
     }
     if (name === "codex_review") {
-        const conversationId = resolveConversationId(args);
-        const targetType = String(args.target_type || "");
+        const targetType = requiredString(args, "target_type");
         return client.runReview({
-            conversationId,
+            conversationId: conversationId,
             targetType,
-            branch: typeof args.branch === "string" ? args.branch : undefined,
-            commitSha: typeof args.commit_sha === "string" ? args.commit_sha : undefined,
-            instructions: typeof args.instructions === "string" ? args.instructions : undefined,
-            cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+            requestId: optionalString(args, "request_id"),
+            branch: optionalString(args, "branch"),
+            commitSha: optionalString(args, "commit_sha"),
+            instructions: optionalString(args, "instructions"),
+            cwd: optionalString(args, "cwd")?.trim(),
             timeoutSec: typeof args.timeout_sec === "number" ? args.timeout_sec : undefined,
         });
     }
     if (name === "codex_reply") {
-        const conversationId = resolveConversationId(args);
-        const interactionId = String(args.interaction_id || "");
-        if (!interactionId)
-            throw new Error("interaction_id is required");
+        const interactionId = requiredString(args, "interaction_id");
         const timeoutSec = typeof args.timeout_sec === "number" ? args.timeout_sec : undefined;
         return client.replyInteraction({
-            conversationId,
+            conversationId: conversationId,
             interactionId,
             response: args.response,
             timeoutSec,
         });
     }
+    if (name === "codex_result") {
+        return client.result(conversationId, requiredString(args, "job_id"));
+    }
+    if (name === "codex_steer") {
+        return client.steer({
+            conversationId: conversationId,
+            jobId: requiredString(args, "job_id"),
+            expectedTurnId: requiredString(args, "expected_turn_id"),
+            requestId: requiredString(args, "request_id"),
+            prompt: requiredString(args, "prompt"),
+        });
+    }
     if (name === "codex_session") {
-        const conversationId = resolveConversationId(args);
-        const action = String(args.action || "");
-        const role = typeof args.role === "string" && args.role.trim() ? args.role.trim() : undefined;
-        const cwd = typeof args.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : undefined;
+        const sessionId = conversationId;
+        const action = requiredString(args, "action");
+        const role = optionalString(args, "role")?.trim();
+        const cwd = optionalString(args, "cwd")?.trim();
         if (action === "enable" || action === "disable") {
-            const state = loadState();
-            const conv = getOrCreateConversation(state, conversationId);
-            conv.enabled = action === "enable";
-            if (cwd)
-                conv.cwd = cwd;
-            conv.updatedAt = new Date().toISOString();
-            saveState(state);
-            return {
-                conversationId,
-                enabled: conv.enabled,
-                cwd: conv.cwd ?? null,
-                roles: conv.roles,
-                configPath: getConfigPath(),
-                statePath: getStatePath(),
-            };
+            return client.store.mutate((state) => {
+                const conv = getOrCreateConversation(state, sessionId);
+                conv.enabled = action === "enable";
+                if (cwd) {
+                    const canonical = canonicalWorkspace(cwd);
+                    const bound = [conv.cwd, ...Object.values(conv.roles).map((slot) => slot.cwd)];
+                    if (bound.some((workspace) => workspace && !samePath(canonicalWorkspace(workspace), canonical))) {
+                        throw new OrchestratorError("WORKSPACE_MISMATCH", "Conversation is already bound to a different workspace");
+                    }
+                    if (!conv.cwd)
+                        client.assertBindingIdle(state, sessionId);
+                    conv.cwd = canonical;
+                }
+                conv.updatedAt = new Date().toISOString();
+                return {
+                    conversationId: sessionId,
+                    enabled: conv.enabled,
+                    cwd: conv.cwd ?? null,
+                    roles: conv.roles,
+                    configPath: getConfigPath(),
+                    statePath: getStatePath(),
+                };
+            });
         }
         if (action === "status") {
-            const state = loadState();
-            const conv = state.conversations[conversationId];
-            const config = loadConfig();
+            if (state.jobs || Object.keys(state.conversations).length || existsSync(getStatePath()))
+                client.syncSnapshot();
+            const conv = ownValue(state.conversations, sessionId);
             const rolesSummary = Object.fromEntries(Object.entries(conv?.roles || {}).map(([roleName, slot]) => {
                 const avgHitPct = slot.totalInputTokens > 0
                     ? Math.round((slot.totalCachedInputTokens / slot.totalInputTokens) * 1000) / 10
@@ -246,21 +312,22 @@ async function handleToolCall(name, args) {
                 return [roleName, { ...slot, cumulativeCacheHitRatePct: avgHitPct }];
             }));
             return {
-                conversationId,
-                enabled: isCodexEnabled(conversationId, cwd ? [cwd] : [], cwd),
+                conversationId: sessionId,
+                enabled: isCodexEnabled(sessionId, cwd ? [cwd] : [], cwd, config, state),
                 explicitEnabled: conv?.enabled ?? null,
                 cwd: conv?.cwd ?? null,
                 configuredRoles: config.roles,
                 roles: rolesSummary,
-                pendingInteractions: conv?.pendingInteractions || [],
+                pendingInteractions: answerableInteractions(state, sessionId),
                 configPath: getConfigPath(),
                 statePath: getStatePath(),
             };
         }
         if (action === "wait" || action === "interrupt") {
             return client.waitOrInterrupt({
-                conversationId,
-                role: role || "dev",
+                conversationId: sessionId,
+                role,
+                jobId: optionalString(args, "job_id"),
                 action,
                 timeoutSec: typeof args.timeout_sec === "number" ? args.timeout_sec : undefined,
             });
@@ -270,31 +337,36 @@ async function handleToolCall(name, args) {
             if (!threadId)
                 throw new Error("thread_id is required when action=attach");
             const attachedSlot = await client.attachRoleThread({
-                conversationId,
+                conversationId: sessionId,
                 role: role || "dev",
                 threadId,
                 cwd,
+                requestId: optionalString(args, "request_id"),
             });
-            return { conversationId, attached: attachedSlot };
+            return { conversationId: sessionId, attached: attachedSlot };
         }
         if (action === "fork") {
-            const forkedSlot = await client.forkRoleThread(conversationId, role || "dev");
-            return { conversationId, forked: forkedSlot };
+            const forkedSlot = await client.forkRoleThread(sessionId, role || "dev", cwd, optionalString(args, "request_id"));
+            return { conversationId: sessionId, forked: forkedSlot };
         }
         if (action === "reset") {
-            const state = loadState();
-            const conv = getOrCreateConversation(state, conversationId);
-            if (role) {
-                delete conv.roles[role];
-                conv.pendingInteractions = conv.pendingInteractions.filter((item) => item.role !== role);
+            if (args.confirm_reset !== true) {
+                throw new OrchestratorError("USER_CONFIRMATION_REQUIRED", "Reset requires confirm_reset: true");
             }
-            else {
-                conv.roles = {};
-                conv.pendingInteractions = [];
-            }
-            conv.updatedAt = new Date().toISOString();
-            saveState(state);
-            return { conversationId, resetRole: role || "all", roles: conv.roles };
+            return client.store.mutate((state) => {
+                client.assertBindingIdle(state, sessionId, role);
+                const conv = getOrCreateConversation(state, sessionId);
+                if (role) {
+                    delete conv.roles[role];
+                    conv.pendingInteractions = conv.pendingInteractions.filter((item) => item.role !== role);
+                }
+                else {
+                    conv.roles = {};
+                    conv.pendingInteractions = [];
+                }
+                conv.updatedAt = new Date().toISOString();
+                return { conversationId: sessionId, resetRole: role || "all", roles: conv.roles };
+            });
         }
         throw new Error(`Unsupported session action: ${action}`);
     }
@@ -315,84 +387,83 @@ async function handleToolCall(name, args) {
     }
     if (name === "codex_config") {
         const action = String(args.action || "");
-        const config = loadConfig();
         if (action === "get") {
             return { configPath: getConfigPath(), statePath: getStatePath(), config };
         }
         if (action === "set_role") {
-            const role = typeof args.role === "string" && args.role.trim() ? args.role.trim() : "";
-            if (!role)
-                throw new Error("role is required for set_role");
-            const prev = config.roles[role] || {
-                model: "gpt-6.2-sol",
-                reasoningEffort: "high",
-                sandbox: "danger-full-access",
-                approvalPolicy: "untrusted",
-            };
-            let nextModel = prev.model;
-            let catalogInfo = null;
-            if (typeof args.model === "string" && args.model.trim()) {
-                const lookup = await resolveModelIdCaseInsensitive(args.model.trim());
-                nextModel = lookup.resolved;
-                catalogInfo = {
-                    matchedFromCatalog: lookup.matchedFromCatalog,
-                    upgradeHint: lookup.upgradeHint,
+            const role = requiredString(args, "role").trim();
+            if ((args.sandbox !== undefined && !isSandboxMode(args.sandbox)) ||
+                (args.approval_policy !== undefined && !isApprovalPolicy(args.approval_policy))) {
+                throw new OrchestratorError("INVALID_ARGUMENT", "Invalid role sandbox or approval policy");
+            }
+            if (args.reasoning_effort !== undefined)
+                requiredString(args, "reasoning_effort");
+            const model = typeof args.model === "string" && args.model.trim()
+                ? await resolveModelIdCaseInsensitive(args.model.trim(), client) : undefined;
+            return client.store.locked(() => {
+                client.store.read();
+                const config = loadConfig();
+                const prev = Object.hasOwn(config.roles, role) ? config.roles[role] : {
+                    model: "gpt-6.2-sol",
+                    reasoningEffort: "high",
+                    sandbox: "danger-full-access",
+                    approvalPolicy: "untrusted",
                 };
-            }
-            config.roles[role] = {
-                model: nextModel,
-                reasoningEffort: typeof args.reasoning_effort === "string"
-                    ? args.reasoning_effort
-                    : prev.reasoningEffort ?? "high",
-                sandbox: (typeof args.sandbox === "string" ? args.sandbox : prev.sandbox),
-                approvalPolicy: (typeof args.approval_policy === "string" ? args.approval_policy : prev.approvalPolicy),
-            };
-            saveConfig(config);
-            return {
-                updatedRole: role,
-                roleConfig: config.roles[role],
-                catalogInfo,
-                note: "Takes effect immediately for new role threads. Existing active threads keep their locked model to preserve prompt cache unless reset/forked.",
-                configPath: getConfigPath(),
-            };
+                const roleConfig = {
+                    model: model?.resolved ?? prev.model,
+                    reasoningEffort: typeof args.reasoning_effort === "string" ? args.reasoning_effort : prev.reasoningEffort ?? "high",
+                    sandbox: (typeof args.sandbox === "string" ? args.sandbox : prev.sandbox),
+                    approvalPolicy: (typeof args.approval_policy === "string" ? args.approval_policy : prev.approvalPolicy),
+                };
+                Object.defineProperty(config.roles, role, { value: roleConfig, enumerable: true, configurable: true, writable: true });
+                saveConfig(config);
+                return {
+                    updatedRole: role,
+                    roleConfig,
+                    catalogInfo: model ? { matchedFromCatalog: model.matchedFromCatalog, upgradeHint: model.upgradeHint ?? null } : null,
+                    note: "Takes effect immediately for new role threads. Existing active threads keep their locked model.",
+                    configPath: getConfigPath(),
+                };
+            });
         }
-        if (action === "set_default_enabled") {
-            if (typeof args.default_enabled !== "boolean") {
-                throw new Error("default_enabled boolean is required");
-            }
-            config.defaultEnabled = args.default_enabled;
-            saveConfig(config);
-            return { defaultEnabled: config.defaultEnabled, configPath: getConfigPath() };
-        }
-        if (action === "add_workspace") {
-            const ws = typeof args.workspace === "string" ? args.workspace.trim() : "";
-            if (!ws)
-                throw new Error("workspace is required");
-            if (!config.enabledWorkspaces.includes(ws))
-                config.enabledWorkspaces.push(ws);
-            saveConfig(config);
-            return { enabledWorkspaces: config.enabledWorkspaces, configPath: getConfigPath() };
-        }
-        if (action === "remove_workspace") {
-            const ws = typeof args.workspace === "string" ? args.workspace.trim() : "";
-            config.enabledWorkspaces = config.enabledWorkspaces.filter((item) => item !== ws);
-            saveConfig(config);
-            return { enabledWorkspaces: config.enabledWorkspaces, configPath: getConfigPath() };
-        }
-        if (action === "set_high_risk_patterns") {
-            if (!Array.isArray(args.patterns))
-                throw new Error("patterns array is required");
-            config.highRiskCommandPatterns = args.patterns.map(String);
-            saveConfig(config);
-            return { highRiskCommandPatterns: config.highRiskCommandPatterns, configPath: getConfigPath() };
-        }
-        if (action === "set_auto_approve") {
-            if (typeof args.auto_approve_non_high_risk !== "boolean") {
-                throw new Error("auto_approve_non_high_risk boolean is required");
-            }
-            config.autoApproveNonHighRisk = args.auto_approve_non_high_risk;
-            saveConfig(config);
-            return { autoApproveNonHighRisk: config.autoApproveNonHighRisk, configPath: getConfigPath() };
+        if (action === "set_default_enabled" || action === "set_auto_approve" || action === "set_high_risk_patterns" ||
+            action === "add_workspace" || action === "remove_workspace") {
+            return client.store.locked(() => {
+                client.store.read();
+                const config = loadConfig();
+                let result;
+                switch (action) {
+                    case "set_default_enabled":
+                        if (typeof args.default_enabled !== "boolean")
+                            throw new OrchestratorError("INVALID_ARGUMENT", "default_enabled boolean is required");
+                        config.defaultEnabled = args.default_enabled;
+                        result = { defaultEnabled: config.defaultEnabled };
+                        break;
+                    case "set_auto_approve":
+                        if (typeof args.auto_approve_non_high_risk !== "boolean")
+                            throw new OrchestratorError("INVALID_ARGUMENT", "auto_approve_non_high_risk boolean is required");
+                        config.autoApproveNonHighRisk = args.auto_approve_non_high_risk;
+                        result = { autoApproveNonHighRisk: config.autoApproveNonHighRisk };
+                        break;
+                    case "set_high_risk_patterns":
+                        if (!Array.isArray(args.patterns) || !args.patterns.every((entry) => typeof entry === "string")) {
+                            throw new OrchestratorError("INVALID_ARGUMENT", "patterns must be an array of strings");
+                        }
+                        config.highRiskCommandPatterns = args.patterns;
+                        result = { highRiskCommandPatterns: config.highRiskCommandPatterns };
+                        break;
+                    default: {
+                        const ws = requiredString(args, "workspace").trim();
+                        if (action === "remove_workspace")
+                            config.enabledWorkspaces = config.enabledWorkspaces.filter((entry) => entry !== ws);
+                        else if (!config.enabledWorkspaces.includes(ws))
+                            config.enabledWorkspaces.push(ws);
+                        result = { enabledWorkspaces: config.enabledWorkspaces };
+                    }
+                }
+                saveConfig(config);
+                return { ...result, configPath: getConfigPath() };
+            });
         }
         throw new Error(`Unsupported config action: ${action}`);
     }
@@ -417,7 +488,7 @@ async function handleRpcMessage(msg) {
                 result: {
                     protocolVersion: clientProtocol,
                     capabilities: { tools: {} },
-                    serverInfo: { name: "codex-orchestrator", version: "0.1.0" },
+                    serverInfo: { name: "codex-orchestrator", version: "0.1.1" },
                 },
             });
             return;
@@ -432,7 +503,7 @@ async function handleRpcMessage(msg) {
         }
         if (method === "tools/call") {
             const toolName = String(params.name || "");
-            const toolArgs = (params.arguments && typeof params.arguments === "object" ? params.arguments : {});
+            const toolArgs = (isRecord(params.arguments) ? params.arguments : {});
             try {
                 const result = await handleToolCall(toolName, toolArgs);
                 writeJsonLine({
@@ -452,7 +523,8 @@ async function handleRpcMessage(msg) {
                         content: [
                             {
                                 type: "text",
-                                text: JSON.stringify({ error: err instanceof Error ? err.message : String(err) }, null, 2),
+                                text: JSON.stringify(err instanceof OrchestratorError ? { ...err.describe(), error: err.message } :
+                                    { error: err instanceof Error ? err.message : String(err) }, null, 2),
                             },
                         ],
                         isError: true,
@@ -476,7 +548,9 @@ async function handleRpcMessage(msg) {
     }
 }
 export function startMcpServer() {
-    cleanupDeadPendingInteractions();
+    void serverClient.store.mutate(pruneDeadPendingInteractions, (removed) => removed > 0).catch((error) => {
+        process.stderr.write("[codex-orchestrator] Could not prune stale interactions: " + String(error) + "\n");
+    });
     const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
     rl.on("line", (line) => {
         const trimmed = line.trim();
@@ -484,7 +558,10 @@ export function startMcpServer() {
             return;
         let parsed;
         try {
-            parsed = JSON.parse(trimmed);
+            const message = JSON.parse(trimmed);
+            if (!message || typeof message !== "object" || Array.isArray(message))
+                throw new Error("Invalid MCP frame");
+            parsed = message;
         }
         catch {
             process.stderr.write(`[codex-orchestrator-mcp] invalid JSON on stdin: ${trimmed}\n`);
@@ -492,9 +569,19 @@ export function startMcpServer() {
         }
         void handleRpcMessage(parsed);
     });
-    rl.on("close", () => {
-        void client.shutdown().finally(() => process.exit(0));
-    });
+    const shutdown = () => {
+        if (outputClosed)
+            return;
+        outputClosed = true;
+        rl.close();
+        process.stdin.destroy();
+        void serverClient.shutdown().catch((error) => {
+            process.stderr.write("[codex-orchestrator] Shutdown failed: " + String(error) + "\n");
+            process.exitCode = 1;
+        });
+    };
+    rl.on("close", shutdown);
+    process.stdout.on("error", shutdown);
 }
 function isDirectRun() {
     if (!process.argv[1])

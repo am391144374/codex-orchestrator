@@ -1,6 +1,13 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync,
+  realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { OrchestratorError } from "./app-server-transport.js";
+import { isPathWithinRoot } from "./filesystem-path.js";
+import type { JobSnapshot } from "./job-store.js";
 
 export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
 export type ApprovalPolicy = "untrusted" | "on-request" | "never";
@@ -41,6 +48,8 @@ export interface RoleSlot {
   sandbox: SandboxMode;
   approvalPolicy: ApprovalPolicy;
   cwd: string;
+  writableCwds?: string[];
+  bindingRevision?: string;
   turnCount: number;
   compactedCount: number;
   lastUsage: TokenUsageSnapshot | null;
@@ -64,6 +73,9 @@ export interface PendingInteractionSummary {
   summary: string;
   payload: unknown;
   ownerPid?: number;
+  ownerInstanceId?: string;
+  generation?: number;
+  jobId?: string;
   createdAt: string;
 }
 
@@ -78,6 +90,7 @@ export interface ConversationState {
 
 export interface OrchestratorState {
   conversations: Record<string, ConversationState>;
+  jobs?: JobSnapshot;
 }
 
 export const MAX_TURN_SLICE_TIMEOUT_SEC = 90;
@@ -137,12 +150,43 @@ export function getStatePath(): string {
   return path.join(resolveDataDir(false), "state.json");
 }
 
+export function syncDirectory(dir: string): void {
+  if (process.platform === "win32") return;
+  const fd = openSync(dir, "r");
+  try {
+    fsyncSync(fd);
+  } catch (error) {
+    if (!["EINVAL", "ENOTSUP", "EOPNOTSUPP"].includes((error as NodeJS.ErrnoException).code || "")) throw error;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function atomicWriteJson(filePath: string, data: unknown): void {
   const dir = path.dirname(filePath);
-  mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmpPath, JSON.stringify(data, null, 2) + "\n", "utf8");
-  renameSync(tmpPath, filePath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = filePath + ".tmp." + randomUUID();
+  let created = false;
+  let published = false;
+  try {
+    const fd = openSync(tmpPath, "wx", 0o600);
+    created = true;
+    try {
+      writeFileSync(fd, JSON.stringify(data, null, 2) + "\n", "utf8");
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmpPath, filePath);
+    published = true;
+    try {
+      syncDirectory(dir);
+    } catch (error) {
+      throw new Error("Snapshot was renamed, but directory sync failed: " + filePath, { cause: error });
+    }
+  } finally {
+    if (created && !published) unlinkSync(tmpPath);
+  }
 }
 
 function buildDefaultConfig(): OrchestratorConfig {
@@ -155,39 +199,130 @@ function buildDefaultConfig(): OrchestratorConfig {
   };
 }
 
-export function loadConfig(): OrchestratorConfig {
-  const cfgPath = getConfigPath();
-  if (!existsSync(cfgPath)) {
-    return buildDefaultConfig();
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object") return false;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+export function ownValue<T>(record: Record<string, T> | undefined, key: string): T | undefined {
+  return record && Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+function nonempty(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function stringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
+
+function counter(value: unknown): boolean {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function positiveInteger(value: unknown): boolean {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function oneOf(value: unknown, variants: readonly string[]): boolean {
+  return typeof value === "string" && variants.includes(value);
+}
+
+function validUsage(value: unknown): boolean {
+  if (value === null) return true;
+  if (!isRecord(value)) return false;
+  const counts = ["inputTokens", "cachedInputTokens", "cacheWriteInputTokens", "outputTokens",
+    "reasoningOutputTokens", "totalTokens", "cacheHitRatePct"];
+  return counts.every((key) => counter(value[key])) &&
+    (value.modelContextWindow == null || counter(value.modelContextWindow));
+}
+
+export function isSandboxMode(value: unknown): value is SandboxMode {
+  return value === "read-only" || value === "workspace-write" || value === "danger-full-access";
+}
+
+export function isApprovalPolicy(value: unknown): value is ApprovalPolicy {
+  return value === "untrusted" || value === "on-request" || value === "never";
+}
+
+function validRole(value: unknown): boolean {
+  return isRecord(value) && nonempty(value.model) && isSandboxMode(value.sandbox) &&
+    isApprovalPolicy(value.approvalPolicy) &&
+    (value.reasoningEffort === undefined || value.reasoningEffort === null ||
+      value.reasoningEffort === "" || nonempty(value.reasoningEffort));
+}
+
+export function canonicalWorkspace(cwd: string): string {
+  try {
+    const canonical = realpathSync.native(cwd);
+    if (!statSync(canonical).isDirectory()) throw new Error("Not a directory");
+    return canonical;
+  } catch {
+    throw new OrchestratorError("WORKSPACE_MISMATCH", "Cannot resolve workspace directory " + cwd);
+  }
+}
+
+function readJson(filePath: string): unknown {
+  let fd: number;
+  try {
+    // A symlink is not a fresh snapshot, and a named pipe must never block a read.
+    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new OrchestratorError("STORAGE_UNAVAILABLE", "Cannot open " + filePath + " (" + (error as NodeJS.ErrnoException).code + ")");
+  }
+  let data: string;
+  try {
+    if (!fstatSync(fd).isFile()) invalidFile(filePath, "storage file type");
+    data = readFileSync(fd, "utf8");
+  } catch (error) {
+    if (error instanceof OrchestratorError) throw error;
+    throw new OrchestratorError("STORAGE_UNAVAILABLE", "Cannot read " + filePath + " (" + (error as NodeJS.ErrnoException).code + ")");
+  } finally {
+    closeSync(fd);
   }
   try {
-    const raw = JSON.parse(readFileSync(cfgPath, "utf8")) as Partial<OrchestratorConfig>;
-    return {
-      codexBin: process.env.CODEX_BIN || raw.codexBin || DEFAULT_CONFIG.codexBin,
-      defaultEnabled:
-        typeof raw.defaultEnabled === "boolean" ? raw.defaultEnabled : DEFAULT_CONFIG.defaultEnabled,
-      enabledWorkspaces: Array.isArray(raw.enabledWorkspaces)
-        ? raw.enabledWorkspaces.filter((v): v is string => typeof v === "string")
-        : [],
-      defaultTurnTimeoutSec:
-        typeof raw.defaultTurnTimeoutSec === "number" && raw.defaultTurnTimeoutSec > 0
-          ? raw.defaultTurnTimeoutSec
-          : DEFAULT_CONFIG.defaultTurnTimeoutSec,
-      autoApproveNonHighRisk:
-        typeof raw.autoApproveNonHighRisk === "boolean"
-          ? raw.autoApproveNonHighRisk
-          : DEFAULT_CONFIG.autoApproveNonHighRisk,
-      roles: {
-        ...structuredClone(DEFAULT_CONFIG.roles),
-        ...(raw.roles && typeof raw.roles === "object" ? raw.roles : {}),
-      },
-      highRiskCommandPatterns: Array.isArray(raw.highRiskCommandPatterns)
-        ? raw.highRiskCommandPatterns.filter((v): v is string => typeof v === "string")
-        : [...DEFAULT_CONFIG.highRiskCommandPatterns],
-    };
+    return JSON.parse(data) as unknown;
   } catch {
-    return structuredClone(DEFAULT_CONFIG);
+    throw new OrchestratorError("STORAGE_UNAVAILABLE", "Malformed JSON in " + filePath);
   }
+}
+
+function invalidFile(filePath: string, field: string): never {
+  throw new OrchestratorError("STORAGE_UNAVAILABLE", "Invalid " + field + " in " + filePath);
+}
+
+export function loadConfig(): OrchestratorConfig {
+  const filePath = getConfigPath();
+  const raw = readJson(filePath);
+  const defaults = buildDefaultConfig();
+  if (raw === undefined) return defaults;
+  if (!isRecord(raw)) invalidFile(filePath, "config");
+  if (raw.codexBin !== undefined && !nonempty(raw.codexBin)) invalidFile(filePath, "codexBin");
+  for (const key of ["defaultEnabled", "autoApproveNonHighRisk"]) {
+    if (raw[key] !== undefined && typeof raw[key] !== "boolean") invalidFile(filePath, key);
+  }
+  for (const key of ["enabledWorkspaces", "highRiskCommandPatterns"]) {
+    if (raw[key] !== undefined && !stringList(raw[key])) invalidFile(filePath, key);
+  }
+  if (raw.defaultTurnTimeoutSec !== undefined && (!counter(raw.defaultTurnTimeoutSec) || raw.defaultTurnTimeoutSec === 0)) {
+    invalidFile(filePath, "defaultTurnTimeoutSec");
+  }
+  if (raw.roles !== undefined && (!isRecord(raw.roles) || !Object.values(raw.roles).every(validRole))) {
+    invalidFile(filePath, "roles");
+  }
+  const saved = raw as Partial<OrchestratorConfig>;
+  const roles = { ...defaults.roles, ...saved.roles };
+  for (const role of Object.values(roles)) {
+    if (role.reasoningEffort === "") role.reasoningEffort = null;
+  }
+  return {
+    ...defaults,
+    ...saved,
+    codexBin: process.env.CODEX_BIN || saved.codexBin || defaults.codexBin,
+    roles,
+  };
 }
 
 export function saveConfig(config: OrchestratorConfig): OrchestratorConfig {
@@ -195,20 +330,164 @@ export function saveConfig(config: OrchestratorConfig): OrchestratorConfig {
   return config;
 }
 
-export function loadState(): OrchestratorState {
-  const statePath = getStatePath();
-  if (!existsSync(statePath)) {
-    return { conversations: {} };
-  }
-  try {
-    const raw = JSON.parse(readFileSync(statePath, "utf8")) as Partial<OrchestratorState>;
-    if (!raw || typeof raw.conversations !== "object" || raw.conversations === null) {
-      return { conversations: {} };
+function validInteraction(value: unknown): boolean {
+  return isRecord(value) && nonempty(value.interactionId) && nonempty(value.threadId) &&
+    typeof value.turnId === "string" && nonempty(value.role) && typeof value.summary === "string" &&
+    typeof value.createdAt === "string" &&
+    oneOf(value.kind, ["command_approval", "file_approval", "permissions_approval", "user_input", "elicitation"]) &&
+    (value.ownerPid === undefined || positiveInteger(value.ownerPid)) &&
+    (value.ownerInstanceId === undefined || nonempty(value.ownerInstanceId)) &&
+    (value.generation === undefined || positiveInteger(value.generation)) &&
+    (value.jobId === undefined || nonempty(value.jobId));
+}
+
+function validSlot(role: string, value: unknown): boolean {
+  if (!isRecord(value) || !validRole(value) || value.role !== role || !nonempty(value.threadId) ||
+      !nonempty(value.cwd) || typeof value.updatedAt !== "string" || !validWritableCwds(value.writableCwds)) return false;
+  if (value.bindingRevision !== undefined && !nonempty(value.bindingRevision)) return false;
+  const totals = ["turnCount", "compactedCount", "totalInputTokens", "totalCachedInputTokens", "totalOutputTokens"];
+  return totals.every((key) => counter(value[key])) && validUsage(value.lastUsage);
+}
+
+function validPayloadHash(value: unknown): boolean {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+
+function uniqueBindingRequest(conversationId: string, requestId: unknown, requests: Set<string>): boolean {
+  if (requestId === undefined) return true;
+  if (!nonempty(requestId)) return false;
+  const key = JSON.stringify([conversationId, requestId]);
+  if (requests.has(key)) return false;
+  requests.add(key);
+  return true;
+}
+
+function absoluteWorkspace(cwd: unknown): boolean {
+  return nonempty(cwd) && !cwd.includes("\0") && path.isAbsolute(cwd);
+}
+
+function validWritableCwds(value: unknown): boolean {
+  return value === undefined || (Array.isArray(value) && value.every(absoluteWorkspace));
+}
+
+function validBindingChanges(value: unknown, requests: Set<string>): boolean {
+  return isRecord(value) && Object.entries(value).every(([id, entry]) => nonempty(id) &&
+    isRecord(entry) && nonempty(entry.conversationId) && nonempty(entry.role) && validOwner(entry.owner) &&
+    Array.isArray(entry.threadIds) && entry.threadIds.every(nonempty) &&
+    (entry.writableCwd === undefined || absoluteWorkspace(entry.writableCwd)) && validWritableCwds(entry.writableCwds) &&
+    (entry.workspaceScopeUnresolved === undefined || typeof entry.workspaceScopeUnresolved === "boolean") &&
+    (entry.reconciliation === undefined || validBindingReconciliation(entry.reconciliation, entry.threadIds)) &&
+    (entry.requestId === undefined ? entry.payloadHash === undefined : validPayloadHash(entry.payloadHash)) &&
+    uniqueBindingRequest(entry.conversationId, entry.requestId, requests));
+}
+
+function validBindingReconciliation(value: unknown, threadIds: unknown[]): boolean {
+  return isRecord(value) && isRecord(value.error) && validFailure(value.error) &&
+    value.error.requires_reconcile === true &&
+    [value.createdThreadId, value.observedThreadId].every((id) => id === undefined || (nonempty(id) && threadIds.includes(id)));
+}
+
+function validBindingOutcomes(value: unknown, requests: Set<string>): boolean {
+  if (!isRecord(value)) return false;
+  for (const [id, outcome] of Object.entries(value)) {
+    if (!isRecord(outcome) || outcome.opId !== id || !nonempty(id) || !oneOf(outcome.action, ["fork", "attach"]) ||
+        !nonempty(outcome.conversationId) || !nonempty(outcome.role) || !validPayloadHash(outcome.payloadHash) ||
+        typeof outcome.committedAt !== "string" || !Number.isFinite(Date.parse(outcome.committedAt)) ||
+        !uniqueBindingRequest(outcome.conversationId, outcome.requestId, requests)) return false;
+    if (outcome.status === "failed") {
+      const error = outcome.error;
+      if (outcome.result !== undefined || !isRecord(error) || !validFailure(error) || error.retryable !== false) return false;
+      if (outcome.action === "fork") {
+        if (error.code !== "PROTOCOL_ERROR" ||
+            (error.requires_reconcile ? !nonempty(outcome.createdThreadId) : outcome.createdThreadId !== undefined)) return false;
+      } else if (outcome.createdThreadId !== undefined || error.requires_reconcile !== false ||
+          !oneOf(error.code, ["THREAD_ALREADY_BOUND", "THREAD_BUSY", "WORKSPACE_BUSY", "WORKSPACE_MISMATCH"])) return false;
+    } else if ((outcome.status !== undefined && outcome.status !== "completed") || outcome.error !== undefined ||
+        outcome.createdThreadId !== undefined || !validSlot(outcome.role, outcome.result)) {
+      return false;
     }
-    return { conversations: raw.conversations };
-  } catch {
-    return { conversations: {} };
   }
+  return true;
+}
+
+function validConversation(id: string, value: unknown): boolean {
+  return isRecord(value) && value.conversationId === id && typeof value.updatedAt === "string" &&
+    (value.enabled === undefined || typeof value.enabled === "boolean") &&
+    (value.cwd === undefined || nonempty(value.cwd)) &&
+    isRecord(value.roles) && Object.entries(value.roles).every(([role, slot]) => validSlot(role, slot)) &&
+    Array.isArray(value.pendingInteractions) && value.pendingInteractions.every(validInteraction);
+}
+
+function validOwner(value: unknown): boolean {
+  return isRecord(value) && positiveInteger(value.pid) && nonempty(value.instanceId) && nonempty(value.startTime);
+}
+
+function validFailure(value: unknown): boolean {
+  return isRecord(value) && nonempty(value.code) && typeof value.message === "string" &&
+    typeof value.retryable === "boolean" && typeof value.requires_reconcile === "boolean" &&
+    (value.job_id === undefined || nonempty(value.job_id));
+}
+
+function validJob(id: string, value: unknown): boolean {
+  if (!isRecord(value) || value.jobId !== id || !nonempty(value.conversationId) || !nonempty(value.role) ||
+      !nonempty(value.canonicalCwd) || typeof value.writeCapable !== "boolean" ||
+      (value.kind !== "turn" && value.kind !== "review") || !validOwner(value.owner) ||
+      !nonempty(value.payloadHash) || !nonempty(value.createdAt) ||
+      !oneOf(value.phase, ["preparing", "starting", "running", "cancelling", "unknown", "terminal", "rejected"])) return false;
+  if (!validWritableCwds(value.writableCwds) ||
+      (value.workspaceScopeUnresolved !== undefined && typeof value.workspaceScopeUnresolved !== "boolean")) return false;
+  if (value.requestId !== undefined && !nonempty(value.requestId)) return false;
+  if (value.acceptedSeq !== undefined && !positiveInteger(value.acceptedSeq)) return false;
+  if (value.attemptId !== undefined && !nonempty(value.attemptId)) return false;
+  if (value.threadId !== undefined && !nonempty(value.threadId)) return false;
+  if (value.turnId !== undefined && !nonempty(value.turnId)) return false;
+  if (value.generation !== undefined && !positiveInteger(value.generation)) return false;
+  if (oneOf(value.phase, ["running", "cancelling", "terminal"]) &&
+      (!nonempty(value.threadId) || !nonempty(value.turnId) || !positiveInteger(value.generation))) return false;
+  if (value.failure !== undefined && !validFailure(value.failure)) return false;
+  if (value.steer !== undefined && (!isRecord(value.steer) || !Object.values(value.steer).every((entry) =>
+    isRecord(entry) && nonempty(entry.hash) && oneOf(entry.state, ["pending", "accepted", "rejected"]) &&
+    (entry.attemptId === undefined || nonempty(entry.attemptId)) &&
+    (entry.reclaimable === undefined || typeof entry.reclaimable === "boolean") &&
+    (entry.failure === undefined || validFailure(entry.failure))))) return false;
+  if (value.phase !== "terminal") return value.result === undefined;
+  const result = value.result;
+  return isRecord(result) && result.job_id === id && result.conversationId === value.conversationId &&
+    result.role === value.role && result.threadId === value.threadId && result.turnId === value.turnId &&
+    oneOf(result.status, ["completed", "failed", "interrupted"]) &&
+    typeof result.finalMessage === "string" && (result.reviewText === undefined || typeof result.reviewText === "string") &&
+    (result.reviewEvidenceGap === undefined || typeof result.reviewEvidenceGap === "string") &&
+    Array.isArray(result.fileChanges) && Array.isArray(result.commandsRun) && validUsage(result.usage);
+}
+
+export function loadState(): OrchestratorState {
+  const filePath = getStatePath();
+  const raw = readJson(filePath);
+  if (raw === undefined) return { conversations: {} };
+  if (!isRecord(raw) || !isRecord(raw.conversations) ||
+      !Object.entries(raw.conversations).every(([id, value]) => validConversation(id, value))) {
+    invalidFile(filePath, "conversations");
+  }
+  if (raw.jobs !== undefined) {
+    const section = raw.jobs;
+    if (!isRecord(section) || section.version !== 1 || !isRecord(section.entries) ||
+        !Object.entries(section.entries).every(([id, value]) => validJob(id, value))) invalidFile(filePath, "jobs");
+    const bindingRequests = new Set<string>();
+    if (section.bindingChanges !== undefined && !validBindingChanges(section.bindingChanges, bindingRequests)) {
+      invalidFile(filePath, "binding reservations");
+    }
+    if (section.bindingOutcomes !== undefined && !validBindingOutcomes(section.bindingOutcomes, bindingRequests)) {
+      invalidFile(filePath, "binding outcomes");
+    }
+  }
+  const state = raw as unknown as OrchestratorState;
+  if (state.jobs) state.jobs.bindingOutcomes ??= {};
+  for (const conversation of Object.values(state.conversations)) {
+    for (const role of Object.values(conversation.roles)) {
+      if (role.reasoningEffort === "") role.reasoningEffort = null;
+    }
+  }
+  return state;
 }
 
 export function saveState(state: OrchestratorState): void {
@@ -219,38 +498,28 @@ export function getOrCreateConversation(
   state: OrchestratorState,
   conversationId: string
 ): ConversationState {
-  const existing = state.conversations[conversationId];
-  if (existing) {
-    if (!existing.roles) existing.roles = {};
-    if (!Array.isArray(existing.pendingInteractions)) existing.pendingInteractions = [];
-    return existing;
-  }
+  const existing = ownValue(state.conversations, conversationId);
+  if (existing) return existing;
   const created: ConversationState = {
     conversationId,
     roles: {},
     pendingInteractions: [],
     updatedAt: new Date().toISOString(),
   };
-  state.conversations[conversationId] = created;
+  Object.defineProperty(state.conversations, conversationId, {
+    value: created, enumerable: true, writable: true, configurable: true,
+  });
   return created;
-}
-
-export function isPathWithinRoot(targetPath: string, rootPath: string): boolean {
-  const resolvedTarget = path.resolve(targetPath);
-  const resolvedRoot = path.resolve(rootPath);
-  if (resolvedTarget === resolvedRoot) return true;
-  const withSep = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
-  return resolvedTarget.startsWith(withSep);
 }
 
 export function isCodexEnabled(
   conversationId: string | undefined,
   workspacePaths: string[] = [],
-  cwd?: string
+  cwd?: string,
+  config = loadConfig(),
+  state = loadState(),
 ): boolean {
-  const config = loadConfig();
-  const state = loadState();
-  const conv = conversationId ? state.conversations[conversationId] : undefined;
+  const conv = conversationId ? ownValue(state.conversations, conversationId) : undefined;
   if (conv && typeof conv.enabled === "boolean") {
     return conv.enabled;
   }
@@ -277,8 +546,19 @@ export function isProcessAlive(pid: number | undefined): boolean {
   }
 }
 
-export function cleanupDeadPendingInteractions(): number {
-  const state = loadState();
+export function answerableInteractions(state: OrchestratorState, conversationId: string): PendingInteractionSummary[] {
+  const conversation = ownValue(state.conversations, conversationId);
+  return (conversation?.pendingInteractions ?? []).filter((item) => {
+    const job = item.jobId ? ownValue(state.jobs?.entries, item.jobId) : undefined;
+    const slot = ownValue(conversation?.roles, item.role);
+    return !!job && job.phase === "running" && job.conversationId === conversationId && job.role === item.role &&
+      job.threadId === item.threadId && job.turnId === item.turnId && slot?.threadId === item.threadId &&
+      job.generation === item.generation && job.owner.instanceId === item.ownerInstanceId &&
+      job.owner.pid === item.ownerPid && isProcessAlive(item.ownerPid);
+  });
+}
+
+export function pruneDeadPendingInteractions(state: OrchestratorState): number {
   let removed = 0;
   for (const conv of Object.values(state.conversations)) {
     if (!Array.isArray(conv.pendingInteractions) || conv.pendingInteractions.length === 0) continue;
@@ -288,13 +568,6 @@ export function cleanupDeadPendingInteractions(): number {
       conv.pendingInteractions = alive;
       conv.updatedAt = new Date().toISOString();
       removed += diff;
-    }
-  }
-  if (removed > 0) {
-    try {
-      saveState(state);
-    } catch {
-      // Ignore write failures in read-only contexts.
     }
   }
   return removed;
