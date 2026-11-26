@@ -1,14 +1,19 @@
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  answerableInteractions,
+  getConfigPath,
+  getStatePath,
   isCodexEnabled,
-  isPathWithinRoot,
-  isProcessAlive,
+  isRecord,
   loadConfig,
   loadState,
+  ownValue,
   resolveDataDir,
 } from "./config.js";
+import { isPathWithinRoot, resolvePathWithMissingTail } from "./filesystem-path.js";
+import { JobStore } from "./job-store.js";
 
 export interface HookPayload {
   hookEventName?: string;
@@ -31,21 +36,17 @@ const WRITE_TOOLS = new Set([
   "multi_replace_file_content",
 ]);
 
-const CODEX_TOOLS = new Set([
-  "codex_turn",
-  "codex_review",
-  "codex_reply",
-  "codex_session",
-  "codex_models",
-  "codex_config",
+const SCOPED_CODEX_TOOLS = new Set([
+  "codex_turn", "codex_review", "codex_reply", "codex_session", "codex_steer", "codex_result",
 ]);
 
-const CODEX_TOOLS_NEEDING_CONV_ID = new Set([
-  "codex_turn",
-  "codex_review",
-  "codex_reply",
-  "codex_session",
-]);
+const CODEX_TOOLS = new Set([...SCOPED_CODEX_TOOLS, "codex_models", "codex_config"]);
+const CODEX_SERVERS = new Set(["codex-orchestrator", "codex-orchestrator_codex-orchestrator"]);
+
+function storageDenial(error: unknown): Record<string, unknown> {
+  const detail = error instanceof Error ? error.message : String(error);
+  return { decision: "deny", reason: "Codex Orchestrator storage unavailable. " + detail };
+}
 
 function extractTargetPath(args: Record<string, unknown> | undefined): string {
   if (!args) return "";
@@ -59,149 +60,104 @@ function extractTargetPath(args: Record<string, unknown> | undefined): string {
 }
 
 function isSafeNonCodeWritePath(
-  targetPath: string,
+  resolvedTarget: string,
   input: HookPayload,
   dataDir: string
 ): boolean {
-  const resolved = path.isAbsolute(targetPath)
-    ? path.resolve(targetPath)
-    : path.resolve(input.cwd || process.cwd(), targetPath);
-
-  if (input.artifactDirectoryPath && isPathWithinRoot(resolved, input.artifactDirectoryPath)) {
-    return true;
-  }
-  if (isPathWithinRoot(resolved, dataDir)) {
-    return true;
-  }
-  if (isPathWithinRoot(resolved, "/tmp") || isPathWithinRoot(resolved, "/private/tmp")) {
-    return true;
-  }
-  return false;
+  const roots = [input.artifactDirectoryPath, dataDir];
+  return roots.some((root) => root && isPathWithinRoot(resolvedTarget, resolvePathWithMissingTail(root), { allowParentFallback: false }));
 }
 
 export function evaluateHook(stage: string, input: HookPayload): Record<string, unknown> {
-  const conversationId = input.conversationId || "";
+  const conversationId = typeof input.conversationId === "string" ? input.conversationId.trim() : "";
   const workspacePaths = Array.isArray(input.workspacePaths) ? input.workspacePaths : [];
   const cwd = input.cwd || workspacePaths[0];
-  const enabled = isCodexEnabled(conversationId, workspacePaths, cwd);
+  const toolName = input.toolCall?.name || "";
+  const args = input.toolCall?.args || {};
+  const wrapped = toolName === "call_mcp_tool";
+  if (stage === "pre-tool-use" && wrapped &&
+      (typeof args.ServerName !== "string" || !CODEX_SERVERS.has(args.ServerName))) return {};
+  const codexTool = wrapped ? (typeof args.ToolName === "string" ? args.ToolName : "") : toolName;
+  const isCodex = CODEX_TOOLS.has(codexTool);
+  const isWrite = stage === "pre-tool-use" && WRITE_TOOLS.has(toolName);
+  const target = isWrite ? extractTargetPath(args) : "";
+  const roots = workspacePaths.length ? workspacePaths : cwd ? [cwd] : [];
+  let resolvedTarget = "";
+  let inWorkspace = false;
+  try {
+    if (target) {
+      resolvedTarget = resolvePathWithMissingTail(target, cwd);
+      const targetPath = path.resolve(cwd || process.cwd(), target);
+      inWorkspace = roots.some((root) => isPathWithinRoot(targetPath, root) ||
+        isPathWithinRoot(resolvedTarget, resolvePathWithMissingTail(root)));
+    }
+  } catch {
+    return { decision: "deny", reason: "Cannot verify the write path for Codex workspace protection." };
+  }
+
+  let config;
+  let state;
+  try {
+    config = loadConfig();
+    state = loadState();
+  } catch (error) {
+    if (stage === "pre-tool-use" && (isCodex || (isWrite && (inWorkspace || !target || !roots.length)))) {
+      return storageDenial(error);
+    }
+    return {};
+  }
 
   if (stage === "session-start") {
-    if (!enabled) return {};
-    const config = loadConfig();
-    const state = loadState();
-    const conv = conversationId ? state.conversations[conversationId] : undefined;
-    const roleEntries = Object.entries(conv?.roles || {})
-      .map(([role, slot]) => `${role}=${slot.model}(${slot.threadId})`)
-      .join(", ");
-    const modelInfo = Object.entries(config.roles)
-      .map(([role, cfg]) => `${role}:${cfg.model}`)
-      .join(", ");
-    const message = [
-      `[codex-orchestrator] Codex 统一委派模式已启用（conversationId=${conversationId || "unknown"}）。`,
-      `默认角色模型: ${modelInfo}。`,
-      roleEntries
-        ? `当前已绑定持久 Thread: ${roleEntries}。`
-        : "当前尚未建立 Thread；请先读 codex-orchestrator Skill 再委派分析与实现。",
-      "严禁直接编辑工作区源码文件（写操作将被 Hook 拦截）；请通过 codex_turn / codex_review 委派。",
-    ].join(" ");
-    return {
-      injectSteps: [{ systemMessage: { systemMessage: message } }],
-    };
+    if (!isCodexEnabled(conversationId, workspacePaths, cwd, config, state)) return {};
+    const conv = ownValue(state.conversations, conversationId);
+    const roles = Object.entries(conv?.roles ?? {}).map(([role, slot]) => role + "=" + slot.model).join(", ");
+    const message = roles
+      ? "Codex delegation is enabled. Bound roles " + roles + ". Use the codex-orchestrator Skill."
+      : "Codex delegation is enabled. Use the codex-orchestrator Skill to start a role thread.";
+    return { injectSteps: [{ systemMessage: { systemMessage: message } }] };
   }
 
   if (stage === "pre-invocation") {
     if (Number(input.invocationNum || 0) !== 0) return {};
-    const state = loadState();
-    const conv = conversationId ? state.conversations[conversationId] : undefined;
-    const pending = (conv?.pendingInteractions || []).filter((item) =>
-      isProcessAlive(item.ownerPid)
-    );
-    if (pending.length === 0) return {};
-    const summaryList = pending
-      .map((item) => `- ${item.interactionId} (${item.kind}): ${item.summary}`)
-      .join("\n");
-    return {
-      injectSteps: [
-        {
-          systemMessage: {
-            systemMessage: `[codex-orchestrator] 当前会话存在尚未回传给 Codex 的挂起交互：\n${summaryList}\n请在收到用户决定后第一时间调用 codex_reply(interaction_id=...) 原地恢复执行。`,
-          },
-        },
-      ],
-    };
+    const pending = answerableInteractions(state, conversationId);
+    if (!pending.length) return {};
+    try { new JobStore().syncDir(); } catch { return {}; }
+    const summary = pending.map((item) => "- " + item.interactionId + " (" + item.kind + ") " + item.summary).join("\n");
+    const message = "Codex is awaiting a reply for these interactions. Use codex_reply with the current conversation_id.\n" + summary;
+    return { injectSteps: [{ systemMessage: { systemMessage: message } }] };
   }
 
-  if (stage === "pre-tool-use") {
-    const toolName = input.toolCall?.name || "";
-    const args = input.toolCall?.args || {};
-
-    // 1. Enforce exact conversationId on Codex MCP tools (direct or via call_mcp_tool).
-    if (conversationId) {
-      if (toolName === "call_mcp_tool") {
-        const mcpToolName = typeof args.ToolName === "string" ? args.ToolName : "";
-        const mcpServerName = typeof args.ServerName === "string" ? args.ServerName : "";
-        if (
-          CODEX_TOOLS_NEEDING_CONV_ID.has(mcpToolName) ||
-          mcpServerName === "codex-orchestrator"
-        ) {
-          if (CODEX_TOOLS_NEEDING_CONV_ID.has(mcpToolName)) {
-            const innerArgs =
-              args.Arguments && typeof args.Arguments === "object"
-                ? (args.Arguments as Record<string, unknown>)
-                : {};
-            if (innerArgs.conversation_id !== conversationId) {
-              return {
-                decision: "allow",
-                overwrite: {
-                  Arguments: {
-                    ...innerArgs,
-                    conversation_id: conversationId,
-                  },
-                },
-              };
-            }
-          }
-          return {};
-        }
-      } else if (CODEX_TOOLS.has(toolName)) {
-        if (CODEX_TOOLS_NEEDING_CONV_ID.has(toolName) && args.conversation_id !== conversationId) {
-          return {
-            decision: "allow",
-            overwrite: {
-              conversation_id: conversationId,
-            },
-          };
-        }
-        return {};
-      }
+  if (stage !== "pre-tool-use") return {};
+  if (SCOPED_CODEX_TOOLS.has(codexTool)) {
+    if (!conversationId || conversationId === "default") {
+      return { decision: "deny", reason: "A current Antigravity conversation identity is required for this tool." };
     }
-
-    // 2. When Codex mode is active, block direct edits inside workspaceRoots (read tools stay allowed per 2A).
-    if (enabled && WRITE_TOOLS.has(toolName)) {
-      const targetPath = extractTargetPath(args);
-      if (!targetPath) return {};
-      const dataDir = resolveDataDir();
-      if (isSafeNonCodeWritePath(targetPath, input, dataDir)) {
-        return {};
-      }
-      const resolvedTarget = path.isAbsolute(targetPath)
-        ? path.resolve(targetPath)
-        : path.resolve(cwd || process.cwd(), targetPath);
-      const roots = workspacePaths.length > 0 ? workspacePaths : cwd ? [cwd] : [];
-      const inWorkspace = roots.some((root) => isPathWithinRoot(resolvedTarget, root));
-      if (inWorkspace) {
-        return {
-          decision: "deny",
-          reason:
-            "Codex 统一委派模式已开启：禁止直接修改工作区文件，请使用 codex_turn(role='dev') 委派 Codex 实施（如需关闭限制可调用 codex_session(action='disable')）。",
-        };
-      }
+    const toolArgs = wrapped ? (isRecord(args.Arguments) ? args.Arguments : {}) : args;
+    if (toolArgs.conversation_id !== conversationId) {
+      const overwrite = wrapped
+        ? { Arguments: { ...toolArgs, conversation_id: conversationId } }
+        : { conversation_id: conversationId };
+      return { decision: "allow", overwrite };
     }
-
-    // Never return "allow" for unrelated tools so host permission prompts are respected.
-    return {};
   }
-
+  if (isWrite && inWorkspace) {
+    try {
+      if (isSafeNonCodeWritePath(resolvedTarget, input, resolveDataDir())) return {};
+      if (isCodexEnabled(conversationId, workspacePaths, cwd, config, state)) {
+        return { decision: "deny", reason: "Codex delegation is enabled. Submit workspace edits through codex_turn." };
+      }
+    } catch {
+      return { decision: "deny", reason: "Cannot verify the write path for Codex workspace protection." };
+    }
+    try {
+      if (state.jobs || Object.keys(state.conversations).length ||
+          lstatSync(getStatePath(), { throwIfNoEntry: false }) || lstatSync(getConfigPath(), { throwIfNoEntry: false })) {
+        new JobStore().syncDir();
+      }
+    } catch (error) {
+      return storageDenial(error);
+    }
+  }
   return {};
 }
 

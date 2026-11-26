@@ -1,6 +1,6 @@
 {
   "name": "codex-orchestrator",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "Codex Orchestrator",
   "description": "Use Antigravity as the unified planner/conversation gateway while delegating code analysis, implementation, and review to persistent role-based Codex app-server threads with prompt-cache preservation and interactive approvals."
 }

@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import {
+  appendFileSync, chmodSync, constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
+  rmSync, statSync, symlinkSync, writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pluginRoot = path.resolve(__dirname, "..");
@@ -12,9 +17,7 @@ const hookGuardPath = path.join(pluginRoot, "dist", "hook-guard.js");
 const mcpServerPath = path.join(pluginRoot, "dist", "mcp-server.js");
 const mockAppServerPath = path.join(pluginRoot, "scripts", "mock-app-server.mjs");
 
-const mode = process.argv[2] || "unit";
-
-function runHookRaw(stage, payload, env) {
+export function runHookRaw(stage, payload, env) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [hookGuardPath, stage], {
       env: { ...process.env, ...env },
@@ -24,20 +27,33 @@ function runHookRaw(stage, payload, env) {
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
     child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+    child.stdin.on("error", reject);
+    child.on("error", reject);
     child.on("close", (code) => {
       if (code !== 0) {
         reject(new Error(`hook-guard exited ${code}: ${stderr}`));
         return;
       }
-      resolve({
-        rawStdout: stdout,
-        rawStderr: stderr,
-        parsed: stdout.trim() ? JSON.parse(stdout) : {},
-      });
+      try {
+        resolve({ rawStdout: stdout, rawStderr: stderr, parsed: stdout.trim() ? JSON.parse(stdout) : {} });
+      } catch (error) {
+        reject(error);
+      }
     });
     child.stdin.write(JSON.stringify(payload));
     child.stdin.end();
   });
+}
+
+export function sameFileIdentity(a, b) {
+  try {
+    const first = statSync(a, { bigint: true });
+    const second = statSync(b, { bigint: true });
+    return first.dev === second.dev && first.ino === second.ino;
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
 }
 
 async function runHook(stage, payload, env) {
@@ -45,25 +61,53 @@ async function runHook(stage, payload, env) {
   return res.parsed;
 }
 
-class McpClient {
-  constructor(env) {
+export class McpClient {
+  constructor(env, { cwd, detached = false, timeoutMs = 0, inheritEnv = true, diagnostics = true } = {}) {
     this.child = spawn(process.execPath, [mcpServerPath], {
-      env: { ...process.env, ...env },
+      env: inheritEnv ? { ...process.env, ...env } : env,
       stdio: ["pipe", "pipe", "pipe"],
+      cwd,
+      detached,
     });
     this.nextId = 1;
     this.pending = new Map();
+    this.timeoutMs = timeoutMs;
+    this.stderr = "";
+    this.closed = new Promise((resolve) => this.child.once("close", resolve));
+    const rejectPending = (error) => {
+      this.failure = error;
+      for (const call of this.pending.values()) {
+        clearTimeout(call.timer);
+        call.reject(error);
+      }
+      this.pending.clear();
+    };
+    this.child.on("error", rejectPending);
+    this.child.stdin.on("error", rejectPending);
+    this.child.on("exit", (code, signal) => {
+      const detail = this.stderr.trim().split("\n").find((line) => /Error|exited/.test(line));
+      rejectPending(new Error(`MCP exited (${signal || code})${detail ? `: ${detail.trim()}` : ""}`));
+    });
     this.child.stderr.on("data", (d) => {
+      if (!diagnostics) return;
       const s = d.toString("utf8").trim();
+      this.stderr = (this.stderr + d.toString("utf8")).slice(-8192);
       if (s && process.env.DEBUG_TEST) console.error("[mcp-stderr]", s);
     });
     const rl = readline.createInterface({ input: this.child.stdout });
     rl.on("line", (line) => {
       if (!line.trim()) return;
-      const msg = JSON.parse(line);
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch (error) {
+        rejectPending(error);
+        return;
+      }
       const p = this.pending.get(msg.id);
       if (p) {
         this.pending.delete(msg.id);
+        clearTimeout(p.timer);
         if (msg.error) p.reject(new Error(JSON.stringify(msg.error)));
         else p.resolve(msg.result);
       }
@@ -71,9 +115,14 @@ class McpClient {
   }
 
   rpc(method, params = {}) {
+    if (this.failure) return Promise.reject(this.failure);
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = this.timeoutMs && setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`No MCP response for ${params.name || method} within ${this.timeoutMs} ms`));
+      }, this.timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
       this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     });
   }
@@ -82,14 +131,18 @@ class McpClient {
     this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
   }
 
-  async callTool(name, args) {
+  async toolResponse(name, args) {
     const res = await this.rpc("tools/call", { name, arguments: args });
     const text = res.content?.[0]?.text || "{}";
-    const parsed = JSON.parse(text);
-    if (res.isError) {
-      throw new Error(`Tool ${name} error: ${text}`);
+    return { isError: res.isError, body: JSON.parse(text) };
+  }
+
+  async callTool(name, args) {
+    const { isError, body } = await this.toolResponse(name, args);
+    if (isError) {
+      throw new Error(`Tool ${name} error: ${JSON.stringify(body)}`);
     }
-    return parsed;
+    return body;
   }
 
   close() {
@@ -98,16 +151,19 @@ class McpClient {
 }
 
 async function runSuite1Hooks() {
-  const dataDir = mkdtempSync(path.join(os.tmpdir(), "codex-orch-hooks-"));
-  const env = { CODEX_ORCHESTRATOR_DATA_DIR: dataDir };
+  const fixture = mkdtempSync(path.join(os.tmpdir(), "codex-orch-hooks-"));
+  const dataDir = path.join(fixture, "data");
+  const workspace = path.join(fixture, "workspace");
+  mkdirSync(workspace);
+  const env = { CODEX_ORCHESTRATOR_DATA_DIR: dataDir, PLUGIN_DATA: dataDir };
   try {
     // 1. Enabled by default: workspace write should be denied on fresh dataDir
     const resDefaultEnabled = await runHook(
       "pre-tool-use",
       {
         conversationId: "conv-1",
-        workspacePaths: ["/Volumes/extend/code/lzfun"],
-        toolCall: { name: "write_file", args: { Path: "/Volumes/extend/code/lzfun/foo.ts" } },
+        workspacePaths: [workspace],
+        toolCall: { name: "write_file", args: { Path: path.join(workspace, "foo.ts") } },
       },
       env
     );
@@ -120,7 +176,7 @@ async function runSuite1Hooks() {
     const disabled = await mcp.callTool("codex_session", {
       conversation_id: "conv-1",
       action: "disable",
-      cwd: "/Volumes/extend/code/lzfun",
+      cwd: workspace,
     });
     assert.equal(disabled.enabled, false);
 
@@ -128,8 +184,8 @@ async function runSuite1Hooks() {
       "pre-tool-use",
       {
         conversationId: "conv-1",
-        workspacePaths: ["/Volumes/extend/code/lzfun"],
-        toolCall: { name: "write_file", args: { Path: "/Volumes/extend/code/lzfun/foo.ts" } },
+        workspacePaths: [workspace],
+        toolCall: { name: "write_file", args: { Path: path.join(workspace, "foo.ts") } },
       },
       env
     );
@@ -141,7 +197,7 @@ async function runSuite1Hooks() {
     const enabled = await mcp.callTool("codex_session", {
       conversation_id: "conv-1",
       action: "enable",
-      cwd: "/Volumes/extend/code/lzfun",
+      cwd: workspace,
     });
     assert.equal(enabled.enabled, true);
     mcp.close();
@@ -152,12 +208,29 @@ async function runSuite1Hooks() {
         "pre-tool-use",
         {
           conversationId: "conv-1",
-          workspacePaths: ["/Volumes/extend/code/lzfun"],
-          toolCall: { name: toolName, args: { Path: "/Volumes/extend/code/lzfun/src/a.ts" } },
+          workspacePaths: [workspace],
+          toolCall: { name: toolName, args: { Path: path.join(workspace, "src", "a.ts") } },
         },
         env
       );
       assert.equal(denied.decision, "deny", `${toolName} should be denied`);
+    }
+    const upperWorkspace = path.join(fixture, "WORKSPACE");
+    if (sameFileIdentity(workspace, upperWorkspace)) {
+      mkdirSync(path.join(workspace, "src"));
+      const denied = await runHook("pre-tool-use", {
+        conversationId: "conv-1", workspacePaths: [workspace],
+        toolCall: { name: "write_file", args: { Path: path.join(upperWorkspace, "SRC", "new.ts") } },
+      }, env);
+      assert.equal(denied.decision, "deny");
+      const allowed = await runHookRaw("pre-tool-use", {
+        conversationId: "conv-1", workspacePaths: [workspace], artifactDirectoryPath: path.join(workspace, "OUTPUT"),
+        toolCall: { name: "write_file", args: { Path: path.join(upperWorkspace, "output", "new.md") } },
+      }, env);
+      assert.equal(allowed.rawStdout, "");
+      console.log("  PASS Hook case-insensitive workspace and missing artifact paths");
+    } else {
+      console.log("  SKIP Hook case-insensitive workspace (test volume is case-sensitive)");
     }
 
     // 4. Enabled: read_file NOT denied (per 2A)
@@ -165,8 +238,8 @@ async function runSuite1Hooks() {
       "pre-tool-use",
       {
         conversationId: "conv-1",
-        workspacePaths: ["/Volumes/extend/code/lzfun"],
-        toolCall: { name: "read_file", args: { Path: "/Volumes/extend/code/lzfun/src/a.ts" } },
+        workspacePaths: [workspace],
+        toolCall: { name: "read_file", args: { Path: path.join(workspace, "src", "a.ts") } },
       },
       env
     );
@@ -177,13 +250,31 @@ async function runSuite1Hooks() {
       "pre-tool-use",
       {
         conversationId: "conv-1",
-        workspacePaths: ["/Volumes/extend/code/lzfun"],
+        workspacePaths: [workspace],
         artifactDirectoryPath: "/tmp/artifacts-1",
         toolCall: { name: "write_file", args: { Path: "/tmp/artifacts-1/plan.md" } },
       },
       env
     );
     assert.deepEqual(artifactAllowed, {});
+    const artifactRoot = path.join(fixture, "artifacts");
+    mkdirSync(artifactRoot);
+    symlinkSync(workspace, path.join(artifactRoot, "workspace-link"), "dir");
+    const escapedArtifact = await runHook("pre-tool-use", {
+      conversationId: "conv-1", workspacePaths: [workspace], artifactDirectoryPath: artifactRoot,
+      toolCall: { name: "write_file", args: { Path: path.join(artifactRoot, "workspace-link", "new", "source.ts") } },
+    }, env);
+    assert.equal(escapedArtifact.decision, "deny");
+    symlinkSync("../workspace/not-yet-created.ts", path.join(artifactRoot, "dangling"), "file");
+    symlinkSync("dangling", path.join(artifactRoot, "chain"), "file");
+    symlinkSync("loop", path.join(artifactRoot, "loop"), "file");
+    for (const name of ["dangling", "chain", "loop"]) {
+      const denied = await runHook("pre-tool-use", {
+        conversationId: "conv-1", workspacePaths: [workspace], artifactDirectoryPath: artifactRoot,
+        toolCall: { name: "write_file", args: { Path: path.join(artifactRoot, name) } },
+      }, env);
+      assert.equal(denied.decision, "deny", "Artifact write through " + name);
+    }
 
     // 6. conversationId overwrite on direct codex_turn and call_mcp_tool
     const owDirect = await runHook(
@@ -214,27 +305,79 @@ async function runSuite1Hooks() {
     );
     assert.equal(owMcp.decision, "allow");
     assert.equal(owMcp.overwrite.Arguments.conversation_id, "conv-1");
+    for (const [serverName, own] of [
+      ["codex-orchestrator_codex-orchestrator", true], ["unrelated-server", false], [["codex-orchestrator"], false], [undefined, false],
+    ]) {
+      const wrapped = await runHookRaw("pre-tool-use", {
+        conversationId: "conv-1",
+        toolCall: { name: "call_mcp_tool", args: { ServerName: serverName, ToolName: "codex_turn", Arguments: { prompt: "hi" } } },
+      }, env);
+      if (own) assert.equal(wrapped.parsed.overwrite.Arguments.conversation_id, "conv-1");
+      else {
+        assert.deepEqual(wrapped.parsed, {});
+        assert.equal(wrapped.rawStdout, "");
+      }
+    }
+    const unrelatedTool = await runHookRaw("pre-tool-use", {
+      conversationId: "conv-1",
+      toolCall: { name: "call_mcp_tool", args: { ServerName: "codex-orchestrator", ToolName: ["codex_turn"] } },
+    }, env);
+    assert.equal(unrelatedTool.rawStdout, "");
+    for (const conversationId of [undefined, "default"]) {
+      const args = { conversation_id: "foreign-conversation", job_id: "fixture" };
+      for (const toolCall of [
+        { name: "codex_result", args },
+        { name: "call_mcp_tool", args: { ServerName: "codex-orchestrator", ToolName: "codex_result", Arguments: args } },
+      ]) {
+        const denied = await runHook("pre-tool-use", { conversationId, toolCall }, env);
+        assert.equal(denied.decision, "deny");
+      }
+    }
+    assert.equal((await runHookRaw("pre-tool-use", {
+      conversationId: "conv-1",
+      toolCall: { name: "codex_result", args: { conversation_id: "conv-1", job_id: "fixture" } },
+    }, env)).rawStdout, "");
+
+    for (const name of ["codex_steer", "codex_result"]) {
+      const base = { conversationId: "conv-1" };
+      const direct = await runHook("pre-tool-use", { ...base, toolCall: { name, args: {} } }, env);
+      assert.equal(direct.overwrite.conversation_id, "conv-1");
+      const wrapped = await runHook("pre-tool-use", {
+        ...base,
+        toolCall: {
+          name: "call_mcp_tool",
+          args: { ServerName: "codex-orchestrator", ToolName: name, Arguments: { job_id: "fixture" } },
+        },
+      }, env);
+      assert.deepEqual(wrapped.overwrite.Arguments, { job_id: "fixture", conversation_id: "conv-1" });
+    }
 
     // 7. SessionStart injects message when enabled
     const ss = await runHook(
       "session-start",
-      { conversationId: "conv-1", workspacePaths: ["/Volumes/extend/code/lzfun"] },
+      { conversationId: "conv-1", workspacePaths: [workspace] },
       env
     );
     assert.ok(Array.isArray(ss.injectSteps) && ss.injectSteps.length === 1);
 
     console.log("SUITE 1 (Hooks): PASS");
   } finally {
-    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(fixture, { recursive: true, force: true });
   }
 }
 
 async function runSuite2MockInteractions() {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "codex-orch-mock-"));
+  const workspace = path.join(dataDir, "workspace");
+  const attachWorkspace = path.join(dataDir, "attached");
+  mkdirSync(workspace);
+  mkdirSync(attachWorkspace);
   const env = {
     CODEX_ORCHESTRATOR_DATA_DIR: dataDir,
+    PLUGIN_DATA: dataDir,
     CODEX_APP_SERVER_CMD: process.execPath,
     CODEX_APP_SERVER_ARGS: JSON.stringify([mockAppServerPath]),
+    CODEX_ORCH_MOCK_OPTIONS: JSON.stringify({ cwd: workspace, threads: { thr_persisted_999: { cwd: attachWorkspace } } }),
   };
   const mcp = new McpClient(env);
   try {
@@ -246,7 +389,7 @@ async function runSuite2MockInteractions() {
       conversation_id: "conv-mock",
       role: "dev",
       prompt: "TRIGGER_APPROVAL_FLOW",
-      cwd: "/Volumes/extend/code/lzfun",
+      cwd: workspace,
     });
     assert.equal(turn1.status, "awaiting_interaction");
     assert.equal(turn1.interaction.kind, "command_approval");
@@ -332,55 +475,57 @@ async function runSuite2MockInteractions() {
     assert.equal(attached.attached.threadId, "thr_persisted_999");
     assert.equal(attached.attached.model, "gpt-6.2-sol");
     assert.equal(attached.attached.reasoningEffort, "xhigh");
-    assert.equal(attached.attached.cwd, "/Volumes/extend/code/lzfun/remdev");
+    assert.equal(attached.attached.cwd, realpathSync(attachWorkspace));
 
     // 5. Verify dead-PID pendingInteractions are ignored by PreInvocation and pruned on cleanup
-    const { cleanupDeadPendingInteractions, loadState, saveState } = await import(
+    const { pruneDeadPendingInteractions } = await import(
       path.join(pluginRoot, "dist", "config.js")
     );
+    const { JobStore } = await import(path.join(pluginRoot, "dist", "job-store.js"));
     const prevEnvDir = process.env.CODEX_ORCHESTRATOR_DATA_DIR;
     process.env.CODEX_ORCHESTRATOR_DATA_DIR = dataDir;
     try {
-      const st = loadState();
-      st.conversations["conv-pid-test"] = {
-        conversationId: "conv-pid-test",
-        roles: {},
-        pendingInteractions: [
-          {
-            interactionId: "int_dead_1",
-            threadId: "thr_1",
-            turnId: "turn_1",
-            role: "dev",
-            kind: "command_approval",
-            summary: "Dead process approval",
-            payload: {},
-            ownerPid: 99999999,
-            createdAt: new Date().toISOString(),
-          },
-          {
-            interactionId: "int_alive_1",
-            threadId: "thr_2",
-            turnId: "turn_2",
-            role: "dev",
-            kind: "user_input",
-            summary: "Alive process question",
-            payload: {},
-            ownerPid: process.pid,
-            createdAt: new Date().toISOString(),
-          },
-        ],
-        updatedAt: new Date().toISOString(),
-      };
-      saveState(st);
+      const store = new JobStore();
+      await store.mutate((st) => {
+        st.conversations["conv-pid-test"] = {
+          conversationId: "conv-pid-test",
+          roles: {},
+          pendingInteractions: [
+            {
+              interactionId: "int_dead_1",
+              threadId: "thr_1",
+              turnId: "turn_1",
+              role: "dev",
+              kind: "command_approval",
+              summary: "Dead process approval",
+              payload: {},
+              ownerPid: 99999999,
+              createdAt: new Date().toISOString(),
+            },
+            {
+              interactionId: "int_alive_1",
+              threadId: "thr_2",
+              turnId: "turn_2",
+              role: "dev",
+              kind: "user_input",
+              summary: "Alive process question",
+              payload: {},
+              ownerPid: process.pid,
+              createdAt: new Date().toISOString(),
+            },
+          ],
+          updatedAt: new Date().toISOString(),
+        };
+      });
 
       const preHook = await runHook("pre-invocation", { conversationId: "conv-pid-test", invocationNum: 0 }, env);
       const msg = preHook.injectSteps?.[0]?.systemMessage?.systemMessage || "";
-      assert.ok(msg.includes("int_alive_1"), "Live-PID pending interaction must be injected");
+      assert.ok(!msg.includes("int_alive_1"), "A legacy projection without a matching job is not answerable");
       assert.ok(!msg.includes("int_dead_1"), "Dead-PID pending interaction must be filtered out");
 
-      const removed = cleanupDeadPendingInteractions();
+      const removed = await store.mutate(pruneDeadPendingInteractions, (count) => count > 0);
       assert.equal(removed, 1);
-      const afterClean = loadState().conversations["conv-pid-test"].pendingInteractions;
+      const afterClean = store.read().conversations["conv-pid-test"].pendingInteractions;
       assert.equal(afterClean.length, 1);
       assert.equal(afterClean[0].interactionId, "int_alive_1");
     } finally {
@@ -395,92 +540,504 @@ async function runSuite2MockInteractions() {
   }
 }
 
-async function runSuite3LiveE2E() {
-  const dataDir = mkdtempSync(path.join(os.tmpdir(), "codex-orch-live-"));
-  const env = {
-    CODEX_ORCHESTRATOR_DATA_DIR: dataDir,
-    CODEX_BIN: "/usr/local/bin/codex",
+class LiveSmokeError extends Error {}
+
+function liveCheck(condition, message) {
+  if (!condition) throw new LiveSmokeError(message);
+}
+
+function diagnosticKind(value) {
+  const detail = typeof value === "string" ? value : JSON.stringify(value ?? "");
+  const status = detail.match(/\b(401|403|404|429|5[0-9][0-9])\b/)?.[1];
+  if (status) return "HTTP_" + status;
+  if (/not logged in|authentication|expired token|missing .*api key/i.test(detail)) return "AUTHENTICATION";
+  if (/model.*(?:not found|not supported|unavailable)|unknown model/i.test(detail)) return "MODEL_UNAVAILABLE";
+  if (/thread settings differ/i.test(detail)) return "ROLE_SETTINGS_MISMATCH";
+  if (/different working directory|workspace.*mismatch/i.test(detail)) return "WORKSPACE_MISMATCH";
+  if (/different thread id|unexpected turn id/i.test(detail)) return "ID_MISMATCH";
+  if (/connection|timed out|deadline exceeded/i.test(detail)) return "CONNECTION_OR_DEADLINE";
+  return "unclassified";
+}
+
+function traceLiveAppServer(codexBin, traceFile) {
+  const child = spawn(codexBin, ["app-server", "--listen", "stdio://"], { stdio: ["pipe", "pipe", "ignore"] });
+  const rpc = new Map();
+  const methods = new Set(["initialize", "initialized", "model/list", "thread/start", "thread/read",
+    "thread/resume", "thread/fork", "turn/start", "turn/steer", "turn/interrupt", "review/start"]);
+  const statuses = ["inProgress", "interrupted", "completed", "failed"];
+  const trace = (record) => appendFileSync(traceFile, JSON.stringify(record) + "\n");
+  const parse = (line, observe) => {
+    try { observe(JSON.parse(line)); } catch { /* The runtime handles malformed frames. */ }
   };
-  const mcp = new McpClient(env);
+
+  readline.createInterface({ input: process.stdin }).on("line", (line) => parse(line, (msg) => {
+    if (!methods.has(msg?.method)) return;
+    if (msg.id !== undefined) rpc.set(msg.id, msg.method);
+    trace({ direction: "request", method: msg.method,
+      threadId: msg.params?.threadId,
+      ...(msg.method === "thread/read" && { includeTurns: msg.params?.includeTurns }),
+      ...(msg.method === "turn/steer" && { expectedTurnId: msg.params?.expectedTurnId }),
+    });
+  }));
+  readline.createInterface({ input: child.stdout }).on("line", (line) => parse(line, (msg) => {
+    if (!msg) return;
+    const method = rpc.get(msg.id);
+    if (method && !msg.method) {
+      rpc.delete(msg.id);
+      const result = msg.result;
+      trace({
+        direction: "response", method,
+        ...(msg.error && { rpcCode: Number.isInteger(msg.error.code) ? msg.error.code : undefined,
+          diagnostic: diagnosticKind(msg.error.message) }),
+        ...(method === "initialize" && result && {
+          homeMatches: result.codexHome === process.env.CODEX_HOME,
+          userAgentPresent: typeof result.userAgent === "string" && result.userAgent.length > 0,
+          platform: ["macos", "linux", "windows"].includes(result.platformOs) ? result.platformOs : "unknown",
+        }),
+        ...((method === "thread/start" || method === "thread/resume" || method === "thread/read" || method === "thread/fork") && result && {
+          threadId: result.thread?.id,
+          ...(method === "thread/fork" && { forkedFromId: result.thread?.forkedFromId }),
+          status: ["idle", "notLoaded", "active", "systemError"].includes(result.thread?.status?.type)
+            ? result.thread.status.type : undefined,
+          ...(method !== "thread/read" && {
+            sandbox: ["readOnly", "workspaceWrite", "dangerFullAccess", "externalSandbox"].includes(result.sandbox?.type)
+              ? result.sandbox.type : undefined,
+            requestedCwdMatches: result.cwd === process.cwd() && result.thread?.cwd === process.cwd(),
+          }),
+        }),
+        ...(method === "turn/steer" && typeof result?.turnId === "string" && { turnId: result.turnId }),
+        ...(result?.turn && statuses.includes(result.turn.status) && { turnId: result.turn.id, status: result.turn.status }),
+      });
+    } else if (msg.method === "turn/completed" && statuses.includes(msg.params?.turn?.status)) {
+      const { threadId, turn } = msg.params;
+      trace({ direction: "event", method: msg.method, threadId, turnId: turn.id, status: turn.status,
+        reviewTextPresent: Array.isArray(turn.items) && turn.items.some((item) => item?.type === "exitedReviewMode" &&
+          typeof item.review === "string" && item.review.trim().length > 0),
+        ...(turn.error && { diagnostic: diagnosticKind(turn.error) }) });
+    } else if (msg.method === "item/completed" && msg.params?.item?.type === "exitedReviewMode") {
+      trace({ direction: "event", method: "exitedReviewMode", threadId: msg.params.threadId, turnId: msg.params.turnId,
+        reviewTextPresent: typeof msg.params.item.review === "string" && msg.params.item.review.trim().length > 0 });
+    }
+  }));
+
+  child.stdin.on("error", () => process.stdin.unpipe(child.stdin));
+  process.stdout.on("error", () => child.kill());
+  child.on("error", () => { process.stdin.destroy(); process.exitCode = 1; });
+  child.on("close", (code) => { process.stdin.destroy(); process.exitCode = code ?? 1; });
+  process.on("SIGTERM", () => child.kill());
+  process.stdin.pipe(child.stdin);
+  child.stdout.pipe(process.stdout);
+}
+
+function prepareLiveAuth(codexHome, authSource) {
   try {
-    await mcp.rpc("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "live-e2e", version: "1" }, capabilities: {} });
-    mcp.notify("notifications/initialized");
+    copyFileSync(path.join(authSource, "auth.json"), path.join(codexHome, "auth.json"), constants.COPYFILE_EXCL);
+    chmodSync(path.join(codexHome, "auth.json"), 0o600);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw new LiveSmokeError("Could not copy the authentication file to the isolated home");
+  }
+  writeFileSync(path.join(codexHome, "config.toml"),
+    'cli_auth_credentials_store = "file"\ncheck_for_update_on_startup = false\nweb_search = "disabled"\n', { mode: 0o600 });
+}
 
-    const toolsRes = await mcp.rpc("tools/list", {});
-    assert.equal(toolsRes.tools.length, 6);
+function liveAuthSource() {
+  return path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"));
+}
 
-    const modelsRes = await mcp.callTool("codex_models", {});
-    const ids = modelsRes.models.map((m) => m.model);
-    assert.ok(ids.includes("gpt-6.2-sol"), "Expected gpt-6.2-sol in model/list");
-    assert.ok(ids.includes("gpt-6.2-astra"), "Expected gpt-6.2-astra in model/list");
+const cliVersionPattern = /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/;
 
-    // Case-insensitive normalization check: gpt-6.2-Astra -> gpt-6.2-astra
-    const cfgRes = await mcp.callTool("codex_config", {
-      action: "set_role",
-      role: "review",
-      model: "gpt-6.2-Astra",
-      reasoning_effort: "high",
-      sandbox: "read-only",
-      approval_policy: "never",
-    });
-    assert.equal(cfgRes.roleConfig.model, "gpt-6.2-astra");
-
-    // Dev role Turn 1
-    const dev1 = await mcp.callTool("codex_turn", {
-      conversation_id: "conv-live",
-      role: "dev",
-      cwd: "/Volumes/extend/code/lzfun",
-      prompt: "Do not run any tools or modify any files. Remember secret tag: ALPHA-909 and reply exactly: DEV_1_OK",
-    });
-    assert.equal(dev1.status, "completed");
-    assert.equal(dev1.model, "gpt-6.2-sol");
-    assert.ok(dev1.threadId);
-
-    // Dev role Turn 2 (must reuse threadId, recall ALPHA-909, and hit prompt cache)
-    const dev2 = await mcp.callTool("codex_turn", {
-      conversation_id: "conv-live",
-      role: "dev",
-      prompt: "Do not run any tools. Repeat the secret tag from my previous message concisely.",
-    });
-    assert.equal(dev2.status, "completed");
-    assert.equal(dev2.threadId, dev1.threadId);
-    assert.ok(dev2.finalMessage.includes("ALPHA-909"), `Expected ALPHA-909, got: ${dev2.finalMessage}`);
-    assert.ok(dev2.usage && dev2.usage.cachedInputTokens > 0, `Expected cachedInputTokens > 0, got: ${JSON.stringify(dev2.usage)}`);
-
-    // Review role Turn 1 (must use gpt-6.2-astra and separate threadId)
-    const rev1 = await mcp.callTool("codex_turn", {
-      conversation_id: "conv-live",
-      role: "review",
-      cwd: "/Volumes/extend/code/lzfun",
-      prompt: "Do not run any tools or modify any files. Reply exactly: REVIEW_READY",
-    });
-    assert.equal(rev1.status, "completed");
-    assert.equal(rev1.model, "gpt-6.2-astra");
-    assert.notEqual(rev1.threadId, dev1.threadId);
-
-    const status = await mcp.callTool("codex_session", {
-      conversation_id: "conv-live",
-      action: "status",
-    });
-    assert.ok(status.roles.dev.threadId === dev1.threadId);
-    assert.ok(status.roles.review.threadId === rev1.threadId);
-
-    console.log(
-      `SUITE 3 (Live Codex E2E): PASS | dev_turn2_cache_hit=${dev2.usage.cacheHitRatePct}% (${dev2.usage.cachedInputTokens}/${dev2.usage.inputTokens}) | dev_thread=${dev1.threadId} | review_thread=${rev1.threadId}`
-    );
-  } finally {
-    mcp.close();
-    rmSync(dataDir, { recursive: true, force: true });
+function assertLiveVersion(version, expected) {
+  const prefix = "codex-cli ";
+  liveCheck(version.startsWith(prefix) && cliVersionPattern.test(version.slice(prefix.length)), "Codex returned an unexpected version");
+  if (expected !== undefined) {
+    liveCheck(cliVersionPattern.test(expected), "Invalid --expected-version");
+    liveCheck(version === prefix + expected, "Expected codex-cli " + expected + ", observed " + version);
   }
 }
 
-if (mode === "unit") {
-  await runSuite1Hooks();
-  await runSuite2MockInteractions();
-} else if (mode === "live") {
-  await runSuite3LiveE2E();
-} else {
-  await runSuite1Hooks();
-  await runSuite2MockInteractions();
-  await runSuite3LiveE2E();
+function hasSteerEvidence(outcome, turnId, trace) {
+  const events = trace.filter((event) => event.method === "turn/steer");
+  return events.some((event) => event.direction === "request" && event.expectedTurnId === turnId) &&
+    events.some((event) => event.direction === "response" &&
+      ((outcome === "accepted" && event.turnId === turnId) ||
+       (outcome === "UNSUPPORTED_CAPABILITY" && event.rpcCode === -32601)));
+}
+
+function testLiveFixtureHelpers() {
+  assert.doesNotThrow(() => assertLiveVersion("codex-cli 0.171.0", "0.171.0"));
+  assert.doesNotThrow(() => assertLiveVersion("codex-cli 0.171.0"));
+  assert.throws(() => assertLiveVersion("codex-cli 0.172.0", "0.171.0"), /Expected codex-cli 0\.171\.0/);
+  assert.throws(() => assertLiveVersion("codex-cli 0.171.0", ""), /Invalid --expected-version/);
+  const request = { direction: "request", method: "turn/steer", expectedTurnId: "probe" };
+  const ack = { direction: "response", method: "turn/steer", turnId: "probe" };
+  const unsupported = { direction: "response", method: "turn/steer", rpcCode: -32601 };
+  assert.ok(!hasSteerEvidence("accepted", "probe", [ack]));
+  assert.ok(!hasSteerEvidence("accepted", "probe", [request]));
+  assert.ok(!hasSteerEvidence("TURN_NOT_ACTIVE", "probe", [request, ack]));
+  assert.ok(!hasSteerEvidence("UNSUPPORTED_CAPABILITY", "probe", [request, { ...unsupported, rpcCode: -32602 }]));
+  assert.ok(hasSteerEvidence("accepted", "probe", [request, ack]));
+  assert.ok(hasSteerEvidence("UNSUPPORTED_CAPABILITY", "probe", [request, unsupported]));
+  const root = mkdtempSync(path.join(os.tmpdir(), "codex-orch-auth-fixture-"));
+  const prior = process.env.CODEX_HOME;
+  try {
+    const source = path.join(root, "custom-home");
+    const destination = path.join(root, "isolated-home");
+    mkdirSync(source);
+    mkdirSync(destination);
+    const dummyAuth = "synthetic offline fixture\n";
+    writeFileSync(path.join(source, "auth.json"), dummyAuth);
+    writeFileSync(path.join(source, "session-fixture"), "must not be copied");
+    process.env.CODEX_HOME = source;
+    prepareLiveAuth(destination, liveAuthSource());
+    assert.equal(readFileSync(path.join(destination, "auth.json"), "utf8"), dummyAuth);
+    if (process.platform !== "win32") assert.equal(statSync(path.join(destination, "auth.json")).mode & 0o777, 0o600);
+    assert.throws(() => statSync(path.join(destination, "session-fixture")), { code: "ENOENT" });
+  } finally {
+    if (prior === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prior;
+    rmSync(root, { recursive: true, force: true });
+  }
+  console.log("SUITE 3 (Offline Live Fixture Helpers): PASS");
+}
+
+function killLiveGroup(mcp) {
+  const pid = mcp?.child.pid;
+  if (!pid) return;
+  try { process.kill(process.platform === "win32" ? pid : -pid, "SIGKILL"); } catch { /* Already exited. */ }
+}
+
+async function stopLiveClient(mcp) {
+  mcp.child.stdin.end();
+  const timer = setTimeout(() => killLiveGroup(mcp), 3000);
+  try {
+    await mcp.closed;
+  } finally {
+    clearTimeout(timer);
+    killLiveGroup(mcp); // Cover a CLI that outlived its stdio proxy.
+  }
+}
+
+async function runSuite3LiveE2E(codexBin, expectedVersion) {
+  const authSource = liveAuthSource();
+  const fixture = realpathSync(mkdtempSync(path.join(os.tmpdir(), "codex-orch-live-")));
+  const dataDir = path.join(fixture, "plugin-data");
+  const codexHome = path.join(fixture, "codex-home");
+  const workspace = path.join(fixture, "repo");
+  const traceFile = path.join(fixture, "protocol.jsonl");
+  const conversationId = "conv-live";
+  const cliScript = fileURLToPath(import.meta.url);
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(GIT_|CODEX_|PLUGIN_DATA$|ANTIGRAVITY_)/.test(name))),
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: os.devNull,
+    CODEX_ORCHESTRATOR_DATA_DIR: dataDir,
+    PLUGIN_DATA: dataDir,
+    CODEX_HOME: codexHome,
+    CODEX_BIN: codexBin,
+    CODEX_APP_SERVER_CMD: process.execPath,
+    CODEX_APP_SERVER_ARGS: JSON.stringify([cliScript, "__live_app_server", codexBin, traceFile]),
+  };
+  let mcp;
+  let interrupted = false;
+  const abort = () => {
+    interrupted = true;
+    killLiveGroup(mcp);
+  };
+  process.on("SIGINT", abort);
+  process.on("SIGTERM", abort);
+  let step = "fixture";
+  const report = (message) => console.log("LIVE " + message);
+  const journal = () => readFileSync(traceFile, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+  const count = (method) => journal().filter((event) => event.direction === "request" && event.method === method).length;
+  const safely = async (name, args) => {
+    const response = await mcp.toolResponse(name, args);
+    if (response.isError) {
+      const code = response.body?.code;
+      const safeCode = typeof code === "string" && /^[A-Z_]{2,45}$/.test(code) ? code : "TOOL_ERROR";
+      const kind = diagnosticKind(response.body?.message ?? response.body?.error);
+      throw new LiveSmokeError(name + " " + safeCode + " (" + kind + ")");
+    }
+    return response.body;
+  };
+  const scoped = (tool, args) => safely(tool, { conversation_id: conversationId, ...args });
+  const session = (action, args = {}) => scoped("codex_session", { action, ...args });
+  const submit = (requestId, prompt, timeoutSec = 15) => scoped("codex_turn", {
+    request_id: requestId, cwd: workspace, role: "dev", prompt, timeout_sec: timeoutSec,
+  });
+  const savedResult = (jobId) => scoped("codex_result", { job_id: jobId });
+  const terminalStatuses = ["completed", "interrupted", "failed"];
+  const awaitTerminal = async (value) => {
+    liveCheck(value.job_id && value.turnId, "Submission did not return a job and turn ID");
+    for (let slice = 0; !terminalStatuses.includes(value.status) && slice < 6; slice++) {
+      liveCheck(value.status !== "awaiting_interaction", "Fixture turn unexpectedly needs approval or user input");
+      value = await session("wait", { job_id: value.job_id, timeout_sec: 15 });
+    }
+    liveCheck(terminalStatuses.includes(value.status), "No terminal result after the bounded wait");
+    return value;
+  };
+  const completed = (value) => {
+    liveCheck(value.status === "completed", "Turn ended " + value.status + " (" + diagnosticKind(value.error) + ")");
+    return value;
+  };
+  const startMcp = async (label) => {
+    liveCheck(!interrupted, "Interrupted");
+    mcp = new McpClient(env, { cwd: workspace, timeoutMs: 160_000, inheritEnv: false, diagnostics: false,
+      detached: process.platform !== "win32" });
+    const init = await mcp.rpc("initialize", {
+      protocolVersion: "2025-06-18", clientInfo: { name: "live-e2e", version: "1" }, capabilities: {},
+    });
+    liveCheck(init.serverInfo?.version === "0.1.1" && init.protocolVersion === "2025-06-18", "Unexpected MCP handshake");
+    mcp.notify("notifications/initialized");
+    const names = new Set((await mcp.rpc("tools/list")).tools.map(({ name }) => name));
+    for (const name of ["codex_turn", "codex_review", "codex_reply", "codex_session", "codex_models", "codex_config", "codex_steer", "codex_result"]) {
+      liveCheck(names.has(name), "Missing MCP tool " + name);
+    }
+    report(label + " MCP initialize 2025-06-18, server 0.1.1, eight tools");
+  };
+  const checkAppHandshake = () => {
+    const entries = journal();
+    const handshake = entries.findLast((item) => item.direction === "response" && item.method === "initialize");
+    liveCheck(handshake?.homeMatches && handshake.userAgentPresent && count("initialized") > 0,
+      "App Server did not confirm initialization and the isolated Codex home");
+    report("App Server initialize ACK and initialized notification, home verified, platform=" + handshake.platform);
+  };
+  const terminalEvidence = (value) => journal().some((item) => item.turnId === value.turnId &&
+    item.status === value.status && (item.method === "turn/completed" || item.method === "turn/start"));
+  try {
+    for (const dir of [dataDir, codexHome, workspace]) mkdirSync(dir, { mode: 0o700 });
+    writeFileSync(traceFile, "", { mode: 0o600 });
+
+    const git = (...args) => execFileSync("git", ["-c", "core.hooksPath=" + os.devNull, ...args], {
+      cwd: workspace, env, stdio: ["ignore", "pipe", "ignore"],
+    });
+    git("init", "--quiet");
+    const fixtureFile = path.join(workspace, "fixture.js");
+    writeFileSync(fixtureFile, "export function double(value) { return value * 2; }\n");
+    git("add", "fixture.js");
+    git("-c", "user.name=Codex Smoke", "-c", "user.email=codex-smoke@example.invalid", "-c", "commit.gpgsign=false",
+      "commit", "--quiet", "-m", "Initialize disposable smoke fixture");
+    writeFileSync(fixtureFile, "export function double(value) { return value + 2; }\n");
+    liveCheck(git("diff", "--name-only").toString().trim() === "fixture.js", "Fixture has no uncommitted review diff");
+
+    step = "version and handshake";
+    const version = execFileSync(codexBin, ["--version"], { cwd: workspace, env, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+    assertLiveVersion(version, expectedVersion);
+    report("binary=" + codexBin + " version=" + version + (expectedVersion ? " (exact version verified)" : ""));
+    prepareLiveAuth(codexHome, authSource);
+    await startMcp("initial");
+
+    step = "model discovery and config";
+    const catalog = (await safely("codex_models", {})).models;
+    liveCheck(Array.isArray(catalog) && catalog.length > 0, "model/list returned an empty catalog");
+    checkAppHandshake();
+    const devModel = catalog.find((model) => model.model === "gpt-6.2-sol")
+      ?? catalog.find((model) => model.isDefault) ?? catalog[0];
+    const reviewModel = catalog.find((model) => model.model === "gpt-6.2-astra") ?? devModel;
+    for (const [role, model, sandbox] of [["dev", devModel, "workspace-write"], ["review", reviewModel, "read-only"]]) {
+      const effort = model.supportedReasoningEfforts.find(({ effort }) => effort === "low")?.effort ?? model.defaultReasoningEffort;
+      const updated = await safely("codex_config", {
+        action: "set_role", role, model: model.model.toUpperCase(), sandbox, approval_policy: "never",
+        ...(effort && { reasoning_effort: effort }),
+      });
+      liveCheck(updated.catalogInfo?.matchedFromCatalog && updated.roleConfig.model === model.model &&
+        updated.roleConfig.sandbox === sandbox, "Case-insensitive model normalization or fixture sandbox mismatch");
+    }
+    report("model/list discovered " + catalog.length + " models; case-insensitive set_role verified for Dev and Review");
+
+    step = "Dev turns and result";
+    const tag = "ALPHA-909";
+    const dev1 = completed(await awaitTerminal(await submit("dev-1",
+      "Use no tools and edit nothing. Remember the public fixture label " + tag + ". Reply exactly DEV_1_OK.")));
+    const devStart = journal().find((item) => item.direction === "response" && item.method === "thread/start" && item.threadId === dev1.threadId);
+    liveCheck(["idle", "notLoaded"].includes(devStart?.status), "Dev thread/start did not report an explicitly startable status");
+    report("Dev thread/start status=" + devStart.status);
+    liveCheck(dev1.finalMessage.includes("DEV_1_OK"), "Dev 1 did not return the fixture label");
+    const dev2 = completed(await awaitTerminal(await submit("dev-2",
+      "Use no tools and edit nothing. Repeat the public fixture label from my preceding message.")));
+    liveCheck(dev2.threadId === dev1.threadId && dev2.finalMessage.includes(tag), "Dev 2 failed thread reuse or tag recall");
+    const devResult = await savedResult(dev2.job_id);
+    liveCheck(isDeepStrictEqual(devResult, await savedResult(dev2.job_id)), "Dev result changed across reads");
+    report("Dev 1 and 2 completed, thread reused, tag recalled, saved result repeatable; cache_hit_pct=" +
+      (Number.isFinite(dev2.usage?.cacheHitRatePct) ? dev2.usage.cacheHitRatePct : "unreported"));
+
+    step = "MCP restart and resume";
+    await stopLiveClient(mcp);
+    mcp = undefined;
+    await startMcp("restarted");
+    liveCheck(isDeepStrictEqual(devResult, await savedResult(dev2.job_id)), "Saved Dev result changed after MCP restart");
+    const dev3 = completed(await awaitTerminal(await submit("dev-3", "Use no tools and edit nothing. Reply exactly DEV_3_OK.")));
+    liveCheck(dev3.threadId === dev1.threadId && dev3.finalMessage.includes("DEV_3_OK"), "Dev 3 failed to resume the fixture thread");
+    checkAppHandshake();
+    liveCheck(journal().some((item) => item.direction === "response" && item.method === "thread/resume" &&
+      item.threadId === dev3.threadId && item.requestedCwdMatches), "No matching Dev resume on the wire");
+    report("saved result survived MCP restart; Dev 3 resumed the same thread");
+
+    step = "native review";
+    const review = completed(await awaitTerminal(await scoped("codex_review", {
+      request_id: "review-1", cwd: workspace, target_type: "uncommittedChanges", timeout_sec: 15,
+    })));
+    const roleState = await session("status");
+    const reviewStart = journal().find((item) => item.direction === "response" && item.method === "thread/start" && item.threadId === review.threadId);
+    liveCheck(review.threadId !== dev1.threadId && roleState.roles.review?.sandbox === "read-only" &&
+      reviewStart?.sandbox === "readOnly" && ["idle", "notLoaded"].includes(reviewStart.status),
+      "Native review did not use an independent read-only thread with an explicitly startable status");
+    report("Review thread/start status=" + reviewStart.status);
+    const reviewResult = await savedResult(review.job_id);
+    liveCheck(isDeepStrictEqual(reviewResult, await savedResult(review.job_id)) &&
+      reviewResult.reviewText === review.reviewText, "Native review result changed across reads");
+    const reviewEvent = journal().some((event) => event.method === "exitedReviewMode" && event.turnId === review.turnId);
+    const wireReviewText = journal().some((event) => event.turnId === review.turnId && event.reviewTextPresent);
+    liveCheck(!wireReviewText || !!reviewResult.reviewText, "Native review text on the wire was lost before settlement");
+    liveCheck(!!review.reviewText || !!review.reviewEvidenceGap, "Native review returned neither output nor an evidence gap");
+    report("native review completed on a distinct read-only thread; repeatable result; reviewText=" +
+      (review.reviewText ? "present" : "absent, reviewEvidenceGap reported") + "; exitedReviewMode=" + (reviewEvent ? "observed" : "unobserved"));
+
+    step = "confirmed reset and attach";
+    const attachAt = journal().length;
+    const cleared = await session("reset", { role: "dev", confirm_reset: true });
+    liveCheck(!cleared.roles.dev && !!cleared.roles.review, "Reset did not clear only the Dev binding");
+    const attached = await session("attach", { role: "dev", thread_id: dev1.threadId, cwd: workspace });
+    const attachWire = journal().slice(attachAt).filter((item) => item.direction === "request");
+    const readAt = attachWire.findIndex((event) => event.method === "thread/read" && event.threadId === dev1.threadId &&
+      event.includeTurns === false);
+    const resumeAt = attachWire.findIndex((event) => event.method === "thread/resume" && event.threadId === dev1.threadId);
+    liveCheck(attached.attached?.threadId === dev1.threadId && attached.attached.cwd === workspace &&
+      readAt >= 0 && resumeAt > readAt, "Metadata-only read and resume did not verify the attached binding");
+    const readStatus = journal().slice(attachAt).find((event) => event.direction === "response" && event.method === "thread/read")?.status;
+    const resumedStatus = journal().slice(attachAt).find((event) => event.direction === "response" && event.method === "thread/resume")?.status;
+    liveCheck(readStatus === "idle" || readStatus === "notLoaded", "The attachment target was not verified idle");
+    liveCheck(resumedStatus === "idle" || resumedStatus === "notLoaded", "The resumed attachment target was not verified idle");
+    liveCheck(isDeepStrictEqual(devResult, await savedResult(dev2.job_id)), "Reset or attach changed the saved Dev result");
+    report("confirmed Dev reset preserved results; thread/read(includeTurns=false) status=" + readStatus +
+      " preceded thread/resume status=" + resumedStatus + " and verified attach");
+
+    step = "steer probe";
+    const steerStarts = count("turn/start");
+    const steerSteers = count("turn/steer");
+    let steerOutcome;
+    let evidence = false;
+    let probes = 0;
+    while (probes < 3 && !evidence) {
+      probes++;
+      const from = journal().length;
+      const command = probes === 1 ? "sleep 8" : "sleep 12 && printf STEER_READY";
+      const steerTurn = await submit("steer-turn-" + probes,
+        `In this disposable workspace run exactly the safe command ${command} once, wait for it, then reply STEER_BASE. Do not edit files.`, 1);
+      const steer = await mcp.toolResponse("codex_steer", {
+        conversation_id: conversationId, job_id: steerTurn.job_id, expected_turn_id: steerTurn.turnId,
+        request_id: "steer-" + probes, prompt: "After the existing operation, reply STEER_UPDATED. Do not edit files.",
+      });
+      steerOutcome = steer.isError ? steer.body.code : "accepted";
+      liveCheck(["accepted", "UNSUPPORTED_CAPABILITY", "TURN_NOT_ACTIVE"].includes(steerOutcome),
+        "Unexpected steer outcome (" + diagnosticKind(steer.body?.message ?? steer.body?.error) + ")");
+      if (!steer.isError) liveCheck(steer.body.turnId === steerTurn.turnId, "Steer acknowledged a different turn");
+      const steered = completed(await awaitTerminal(steerTurn));
+      const trace = journal().slice(from);
+      liveCheck(steered.turnId === steerTurn.turnId && count("turn/start") === steerStarts + probes &&
+        trace.filter((event) => event.direction === "request" && event.method === "turn/steer").length <= 1,
+      "Steer dispatched a duplicate request or changed the turn ID");
+      evidence = hasSteerEvidence(steerOutcome, steerTurn.turnId, trace);
+    }
+    const sentSteers = count("turn/steer") - steerSteers;
+    liveCheck(evidence && sentSteers >= 1, "No acknowledged or explicitly unsupported wire turn/steer after " + probes + " probe turns");
+    report("steer=" + steerOutcome + ", wire turn/steer count=" + sentSteers + ", probe turns=" + probes + ", duplicate starts=0");
+
+    step = "interrupt terminal evidence";
+    const priorInterrupts = count("turn/interrupt");
+    const interruptTurn = await submit("interrupt-turn",
+      "In this disposable workspace run exactly the safe command sleep 12 once, wait for it, then reply INTERRUPT_DONE. Do not edit files.", 1);
+    let requested = interruptTurn;
+    if (!terminalStatuses.includes(interruptTurn.status)) {
+      const response = await mcp.toolResponse("codex_session", {
+        conversation_id: conversationId, action: "interrupt", job_id: interruptTurn.job_id, timeout_sec: 1,
+      });
+      if (response.isError) {
+        liveCheck(["INTERRUPT_UNCONFIRMED", "RPC_TIMEOUT", "DISPATCH_UNKNOWN"].includes(response.body.code),
+          "Unexpected interrupt outcome (" + diagnosticKind(response.body?.message ?? response.body?.error) + ")");
+      } else requested = response.body;
+    }
+    const result = await awaitTerminal(requested);
+    liveCheck(["interrupted", "completed"].includes(result.status) && result.turnId === interruptTurn.turnId &&
+      terminalEvidence(result), "Interrupt lacks authoritative terminal evidence for the expected turn");
+    liveCheck((await savedResult(result.job_id)).status === result.status, "Saved interrupt status differs from terminal evidence");
+    const sent = count("turn/interrupt") - priorInterrupts;
+    liveCheck(sent <= 1, "Duplicate interrupt RPCs");
+    report("interrupt wire count=" + sent + "; authoritative terminal status=" + result.status +
+      (sent === 0 ? " (turn completed before dispatch)" : ""));
+    liveCheck(sent === 1, "Live interrupt RPC was not observed");
+
+    step = "fork child lifecycle";
+    const forkAt = journal().length;
+    const forkArgs = { conversation_id: conversationId, action: "fork", role: "dev", cwd: workspace, request_id: "fork-lifecycle" };
+    const fork = await mcp.toolResponse("codex_session", forkArgs);
+    const forkWire = journal().slice(forkAt).filter((item) => item.method === "thread/fork");
+    const requests = forkWire.filter((item) => item.direction === "request");
+    const child = forkWire.find((item) => item.direction === "response");
+    const childStatus = child?.status ?? "unobserved";
+    liveCheck(childStatus === "idle" || childStatus === "notLoaded", "Fork returned child status " + childStatus);
+    liveCheck(requests.length === 1 && requests[0].threadId === dev1.threadId, "Fork wire request did not target the expected parent");
+    const id = child?.threadId;
+    const uuidV7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    liveCheck(typeof id === "string" && id.trim() === id && uuidV7.test(id) && id.toLowerCase() !== requests[0].threadId.toLowerCase(),
+      "Fork wire response did not contain a distinct UUIDv7 child");
+    const lineage = child.forkedFromId;
+    liveCheck(lineage == null || (typeof lineage === "string" && lineage.toLowerCase() === requests[0].threadId.toLowerCase()),
+      "Fork wire response claimed a different parent");
+    liveCheck(!fork.isError && id.toLowerCase() === fork.body.forked?.threadId && child.requestedCwdMatches,
+    "Fork did not commit the distinct idle child observed on the wire");
+    liveCheck(isDeepStrictEqual(fork.body, await session("fork", { role: "dev", cwd: workspace, request_id: "fork-lifecycle" })) &&
+      journal().slice(forkAt).filter((item) => item.direction === "request" && item.method === "thread/fork").length === 1,
+    "Fork replay sent another RPC or changed the saved binding");
+    report("thread/fork parent and distinct UUIDv7 child verified, child status=" + childStatus +
+      ", lineage=" + (lineage == null ? "unreported" : "matched") + ", one wire fork, replay preserved the result");
+
+    report("SUITE 3 PASS");
+  } catch (error) {
+    const message = interrupted ? "Interrupted" : error instanceof LiveSmokeError ? error.message : "Unexpected harness or process failure";
+    throw new LiveSmokeError(step + " — " + message);
+  } finally {
+    try {
+      if (mcp) await stopLiveClient(mcp);
+    } finally {
+      try {
+        rmSync(fixture, { recursive: true, force: true });
+      } finally {
+        process.off("SIGINT", abort);
+        process.off("SIGTERM", abort);
+      }
+    }
+  }
+}
+
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv[2] === "__live_app_server") {
+    traceLiveAppServer(process.argv[3], process.argv[4]);
+  } else {
+    await main();
+  }
+}
+
+async function main() {
+  const { values, positionals } = parseArgs({
+    options: { "codex-bin": { type: "string" }, "expected-version": { type: "string" } },
+    allowPositionals: true,
+  });
+  const [mode = "unit"] = positionals;
+  if (positionals.length > 1 || !["unit", "live"].includes(mode) || (mode === "unit" && Object.keys(values).length)) {
+    throw new Error("Usage: node scripts/test-e2e.mjs unit | live [--codex-bin /absolute/path/to/codex] [--expected-version X.Y.Z]");
+  }
+  if (mode === "unit") {
+    await runSuite1Hooks();
+    await runSuite2MockInteractions();
+    testLiveFixtureHelpers();
+    const { runStorageRecoveryTests } = await import("./test-storage-recovery.mjs");
+    await runStorageRecoveryTests();
+  } else {
+    try {
+      await runSuite3LiveE2E(path.resolve(values["codex-bin"] || "/usr/local/bin/codex"), values["expected-version"]);
+    } catch (error) {
+      console.error("SUITE 3 FAIL — " + (error instanceof LiveSmokeError ? error.message : "Unexpected cleanup failure"));
+      process.exitCode = 1;
+    }
+  }
 }
