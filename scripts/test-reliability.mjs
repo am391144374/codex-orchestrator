@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import childProcess, { spawn } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import {
   appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync,
-  rmSync, symlinkSync, writeFileSync,
+  rmSync, writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { McpClient, runHookRaw, sameFileIdentity } from "./test-e2e.mjs";
+import { CodexAppServerClient } from "../dist/app-server-client.js";
+import { McpClient, linkDirectory, runHookRaw, sameFileIdentity } from "./test-e2e.mjs";
 
 const script = fileURLToPath(import.meta.url);
 const mock = fileURLToPath(new URL("./mock-app-server.mjs", import.meta.url));
@@ -84,8 +86,7 @@ function openFixture(root, label) {
     CODEX_ORCHESTRATOR_EARLY_EVENT_LIMIT: "16",
   };
 
-  const clients = [];
-  function start(name, options = {}, envOverrides = {}) {
+  function mockControl(name, options = {}, envOverrides = {}) {
     const transcript = path.join(dir, name + "-trace.jsonl");
     const control = path.join(dir, name + "-control.jsonl");
     writeFileSync(control, "");
@@ -94,11 +95,6 @@ function openFixture(root, label) {
       ...envOverrides,
       CODEX_ORCH_MOCK_OPTIONS: JSON.stringify({ name, transcript, control, cwd: workspace, ...options }),
     };
-    const mcp = new McpClient(clientEnv, { cwd: workspace, detached: groupSignals, timeoutMs: responseLimit });
-    clients.push(mcp);
-    if (mcp.child.pid) {
-      writeFileSync(path.join(root, "processes", String(mcp.child.pid)), "", { flag: "wx" });
-    }
     const trace = () => records(transcript);
     const seen = (direction, predicate, label) => until(
       () => trace().find((row) => row.direction === direction && predicate(row.message, row)),
@@ -108,6 +104,17 @@ function openFixture(root, label) {
       appendFileSync(control, JSON.stringify(command) + "\n");
       return seen("control", (message) => JSON.stringify(message) === JSON.stringify(command), command.action);
     };
+    return { clientEnv, trace, seen, sendControl };
+  }
+
+  const clients = [];
+  function start(name, options = {}, envOverrides = {}) {
+    const { clientEnv, trace, seen, sendControl } = mockControl(name, options, envOverrides);
+    const mcp = new McpClient(clientEnv, { cwd: workspace, detached: groupSignals, timeoutMs: responseLimit });
+    clients.push(mcp);
+    if (mcp.child.pid) {
+      writeFileSync(path.join(root, "processes", String(mcp.child.pid)), "", { flag: "wx" });
+    }
     return {
       mcp, trace, seen, sendControl,
       method: (method) => trace().filter((row) => row.direction === "in" && row.message.method === method),
@@ -116,8 +123,47 @@ function openFixture(root, label) {
     };
   }
 
+  async function withAppClient(name, options, test) {
+    const { clientEnv, trace, sendControl } = mockControl(name, options);
+    const previous = Object.fromEntries(Object.keys(clientEnv).map((key) => [key, process.env[key]]));
+    const children = [];
+    const spawnChild = childProcess.spawn;
+    Object.assign(process.env, clientEnv);
+    childProcess.spawn = (command, args, spawnOptions) => {
+      if (command !== process.execPath || args?.[0] !== mock) return spawnChild(command, args, spawnOptions);
+      // The extra OS pipe is closable while the child is alive, including on Windows where uv_pipe_open duplicates fd 1.
+      const child = spawnChild(command, args, options.stdoutFd
+        ? { ...spawnOptions, stdio: ["pipe", "ignore", "pipe", "pipe"] } : spawnOptions);
+      if (options.stdoutFd) child.stdout = child.stdio[options.stdoutFd];
+      const marker = path.join(root, "processes", String(child.pid));
+      const closed = new Promise((resolve) => child.once("close", resolve));
+      children.push({ child, closed, marker });
+      if (child.pid) writeFileSync(marker, "", { flag: "wx" });
+      return child;
+    };
+    syncBuiltinESMExports();
+    const client = new CodexAppServerClient();
+    try {
+      await test(client, { trace, sendControl });
+    } finally {
+      try { await client.shutdown(); } finally {
+        for (const { child, closed, marker } of children) {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+          await closed;
+          if (child.pid) rmSync(marker, { force: true });
+        }
+        childProcess.spawn = spawnChild;
+        syncBuiltinESMExports();
+        for (const [key, value] of Object.entries(previous)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    }
+  }
+
   return {
-    data, env, workspace, otherWorkspace, start, dir,
+    data, env, workspace, otherWorkspace, start, dir, withAppClient,
     state: () => JSON.parse(readText(path.join(data, "state.json")) || "{}"),
     hook: (stage, payload) => runHookRaw(stage, payload, env),
     async stop(mcp) {
@@ -763,7 +809,7 @@ const tests = {
       const sharedThread = { [seeded.threadId]: { cwd: f.workspace } };
       const b = f.start("contender", { threads: sharedThread });
       const alias = path.join(f.dir, "workspace-alias");
-      symlinkSync(f.workspace, alias, "dir");
+      linkDirectory(f.workspace, alias);
       assert.equal(realpathSync(alias), realpathSync(f.workspace));
       const winner = turn(a, f, "OWNER", { request_id: "owner" });
       void winner.catch(() => {});
@@ -856,7 +902,7 @@ const tests = {
       });
       assert.equal(write.parsed.decision, "deny");
       const alias = path.join(f.dir, "workspace-link");
-      symlinkSync(f.workspace, alias, "dir");
+      linkDirectory(f.workspace, alias);
       const throughAlias = await f.hook("pre-tool-use", {
         conversationId: identity, cwd: f.workspace, workspacePaths: [f.workspace],
         toolCall: { name: "write_file", args: { Path: path.join(alias, "new", "change.ts") } },
@@ -999,7 +1045,7 @@ const tests = {
       const c = f.start("cwd");
       const first = await turn(c, f, "BOUND");
       const alias = path.join(f.dir, "alias");
-      symlinkSync(f.workspace, alias, "dir");
+      linkDirectory(f.workspace, alias);
       const viaAlias = await turn(c, f, "SAME_CWD", { cwd: alias });
       assert.equal(viaAlias.threadId, first.threadId);
       const wrong = await tool(c, "codex_turn", turnArgs(f, "WRONG_CWD", { cwd: f.otherWorkspace }));
@@ -1214,14 +1260,26 @@ const tests = {
       assert.equal(f.state().conversations[identity].roles.dev.turnCount, 1);
     }],
     ["app-server-stdout-eof-retires-generation", async (f) => {
-      const c = f.start("stdout-eof", { faults: { "turn/start": "hold" } });
-      const active = await turn(c, f, "NO_TERMINAL");
-      await c.sendControl({ action: "stdoutEof" });
-      expectError(await tool(c, "codex_session", {
-        conversation_id: identity, action: "wait", job_id: jobId(active), timeout_sec: 1,
-      }), ["DISPATCH_UNKNOWN"]);
-      assert.equal(f.state().jobs.entries[jobId(active)].phase, "unknown");
-      assert.deepEqual(await c.mcp.rpc("ping"), {});
+      await f.withAppClient("stdout-eof", { stdoutFd: 3, faults: { "turn/start": "hold" } }, async (client, c) => {
+        const active = await client.runTurn({ conversationId: identity, role: "dev", cwd: f.workspace, prompt: "NO_TERMINAL", timeoutSec: 1 });
+        assert.equal(active.status, "running");
+        const old = client.transport;
+        let eofWhileAlive = false;
+        old.child.stdout.prependOnceListener("end", () => {
+          eofWhileAlive = old.child.exitCode === null && old.child.signalCode === null;
+        });
+        await c.sendControl({ action: "stdoutEof" });
+        const failed = await until(() => {
+          const job = f.state().jobs.entries[jobId(active)];
+          return job.phase === "unknown" && job.failure;
+        }, "real protocol stdout EOF persisted");
+        assert.equal(eofWhileAlive, true);
+        assert.equal(failed.code, "DISPATCH_UNKNOWN");
+        assert.match(failed.message, /stdout reached EOF/);
+        await assert.rejects(client.result(identity, jobId(active)), { code: "DISPATCH_UNKNOWN" });
+        assert.ok((await client.listModels(true)).data.length);
+        assert.ok(client.transport.generation > old.generation);
+      });
     }],
     ["mcp-stdout-disconnect-shuts-down-cleanly", async (f) => {
       const c = f.start("mcp-stdout", { faults: { "turn/start": "hold" } });
@@ -1295,17 +1353,28 @@ const tests = {
       assert.deepEqual(await c.mcp.rpc("ping"), {});
     }],
     ["retired-generation-frame", async (f) => {
-      const c = f.start("retired", { faults: { "turn/start": "hold", "model/list": "exitWithTail" } });
-      const before = await turn(c, f, "TERMINAL_BEFORE_EXIT");
-      await finish(c, before);
-      assert.equal((await session(c, "wait")).status, "completed");
-      await tool(c, "codex_models", {});
-      const after = await turn(c, f, "CURRENT");
-      assert.notEqual(after.turnId, before.turnId);
-      await c.sendControl({ action: "retiredFrames", messages: [completedFrame(after, "failed")] });
-      assert.equal((await session(c, "wait")).status, "running", "A retired generation settled the current turn");
-      await finish(c, after);
-      assert.equal((await session(c, "wait")).status, "completed", "A retired generation settled the current turn");
+      await f.withAppClient("retired", { faults: { "turn/start": "hold", "model/list": "exit" } }, async (client, c) => {
+        const start = (prompt) => client.runTurn({ conversationId: identity, role: "dev", cwd: f.workspace, prompt, timeoutSec: 1 });
+        const wait = (job) => client.waitOrInterrupt({ conversationId: identity, jobId: jobId(job), action: "wait", timeoutSec: 1 });
+        const before = await start("TERMINAL_BEFORE_EXIT");
+        const old = client.transport;
+        await finish(c, before);
+        assert.equal((await wait(before)).status, "completed");
+        await assert.rejects(client.listModels(true), { code: "TRANSPORT_LOST" });
+        await until(() => old.child.exitCode !== null || old.child.signalCode !== null, "old App Server exited");
+        const after = await start("CURRENT");
+        assert.notEqual(after.turnId, before.turnId);
+        assert.ok(client.transport.generation > old.generation);
+        assert.equal(after.status, "running");
+        // Deliver an already-decoded late frame through the original transport callback.
+        // It carries the new turn's IDs so only the retired generation distinguishes it.
+        old.onMessage(completedFrame(after, "failed"));
+        assert.equal((await wait(after)).status, "running", "A retired generation settled the current turn");
+        assert.equal(f.state().jobs.entries[jobId(after)].phase, "running");
+        await finish(c, after);
+        assert.equal((await wait(after)).status, "completed");
+        assert.equal((await client.result(identity, jobId(after))).status, "completed");
+      });
     }],
   ],
   F12: [

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import {
-  appendFileSync, chmodSync, constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
+  appendFileSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
   rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -10,6 +10,9 @@ import readline from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
+import { clampTurnTimeoutSec, DEFAULT_CONFIG, pruneDeadPendingInteractions } from "../dist/config.js";
+import { samePath } from "../dist/filesystem-path.js";
+import { JobStore } from "../dist/job-store.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pluginRoot = path.resolve(__dirname, "..");
@@ -56,10 +59,30 @@ export function sameFileIdentity(a, b) {
   }
 }
 
+export function linkDirectory(target, alias) {
+  symlinkSync(path.resolve(target), alias, process.platform === "win32" ? "junction" : "dir");
+}
+
+function createFileSymlinkFixtures(artifactRoot) {
+  const links = [["dangling", "../workspace/not-yet-created.ts"], ["chain", "dangling"], ["loop", "loop"]];
+  // The first link also probes file-symlink capability on this volume.
+  try {
+    symlinkSync(links[0][1], path.join(artifactRoot, links[0][0]), "file");
+  } catch (error) {
+    if (process.platform !== "win32" || error.code !== "EPERM") throw error;
+    console.log("  SKIP Hook file symlinks (dangling, chain, loop) — Windows file-symlink privilege unavailable (EPERM)");
+    return [];
+  }
+  for (const [name, target] of links.slice(1)) symlinkSync(target, path.join(artifactRoot, name), "file");
+  return links.map(([name]) => name);
+}
+
 async function runHook(stage, payload, env) {
   const res = await runHookRaw(stage, payload, env);
   return res.parsed;
 }
+
+class McpTimeoutError extends Error {}
 
 export class McpClient {
   constructor(env, { cwd, detached = false, timeoutMs = 0, inheritEnv = true, diagnostics = true } = {}) {
@@ -120,7 +143,7 @@ export class McpClient {
     return new Promise((resolve, reject) => {
       const timer = this.timeoutMs && setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`No MCP response for ${params.name || method} within ${this.timeoutMs} ms`));
+        reject(new McpTimeoutError(`No MCP response for ${params.name || method} within ${this.timeoutMs} ms`));
       }, this.timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
@@ -145,8 +168,10 @@ export class McpClient {
     return body;
   }
 
-  close() {
-    this.child.kill();
+  async close() {
+    this.child.stdin.end();
+    const timer = setTimeout(() => this.child.kill("SIGKILL"), 3000);
+    try { await this.closed; } finally { clearTimeout(timer); }
   }
 }
 
@@ -156,6 +181,7 @@ async function runSuite1Hooks() {
   const workspace = path.join(fixture, "workspace");
   mkdirSync(workspace);
   const env = { CODEX_ORCHESTRATOR_DATA_DIR: dataDir, PLUGIN_DATA: dataDir };
+  let mcp;
   try {
     // 1. Enabled by default: workspace write should be denied on fresh dataDir
     const resDefaultEnabled = await runHook(
@@ -170,7 +196,7 @@ async function runSuite1Hooks() {
     assert.equal(resDefaultEnabled.decision, "deny");
 
     // 2. Disable conv-1 via MCP server and verify pass-through with empty stdout
-    const mcp = new McpClient(env);
+    mcp = new McpClient(env);
     await mcp.rpc("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "test", version: "1" }, capabilities: {} });
     mcp.notify("notifications/initialized");
     const disabled = await mcp.callTool("codex_session", {
@@ -200,7 +226,8 @@ async function runSuite1Hooks() {
       cwd: workspace,
     });
     assert.equal(enabled.enabled, true);
-    mcp.close();
+    await mcp.close();
+    mcp = undefined;
 
     // 3. Enabled: workspace write_file & edit_file denied
     for (const toolName of ["write_file", "edit_file"]) {
@@ -259,16 +286,13 @@ async function runSuite1Hooks() {
     assert.deepEqual(artifactAllowed, {});
     const artifactRoot = path.join(fixture, "artifacts");
     mkdirSync(artifactRoot);
-    symlinkSync(workspace, path.join(artifactRoot, "workspace-link"), "dir");
+    linkDirectory(workspace, path.join(artifactRoot, "workspace-link"));
     const escapedArtifact = await runHook("pre-tool-use", {
       conversationId: "conv-1", workspacePaths: [workspace], artifactDirectoryPath: artifactRoot,
       toolCall: { name: "write_file", args: { Path: path.join(artifactRoot, "workspace-link", "new", "source.ts") } },
     }, env);
     assert.equal(escapedArtifact.decision, "deny");
-    symlinkSync("../workspace/not-yet-created.ts", path.join(artifactRoot, "dangling"), "file");
-    symlinkSync("dangling", path.join(artifactRoot, "chain"), "file");
-    symlinkSync("loop", path.join(artifactRoot, "loop"), "file");
-    for (const name of ["dangling", "chain", "loop"]) {
+    for (const name of createFileSymlinkFixtures(artifactRoot)) {
       const denied = await runHook("pre-tool-use", {
         conversationId: "conv-1", workspacePaths: [workspace], artifactDirectoryPath: artifactRoot,
         toolCall: { name: "write_file", args: { Path: path.join(artifactRoot, name) } },
@@ -362,6 +386,7 @@ async function runSuite1Hooks() {
 
     console.log("SUITE 1 (Hooks): PASS");
   } finally {
+    await mcp?.close();
     rmSync(fixture, { recursive: true, force: true });
   }
 }
@@ -430,9 +455,6 @@ async function runSuite2MockInteractions() {
     assert.equal(resumed2.usage.cacheHitRatePct, 80);
 
     // 3. Verify timeout clamping (300 -> 90, default 60) + between-slice completion recovery
-    const { clampTurnTimeoutSec, DEFAULT_CONFIG } = await import(
-      path.join(pluginRoot, "dist", "config.js")
-    );
     assert.equal(DEFAULT_CONFIG.defaultTurnTimeoutSec, 60);
     assert.equal(clampTurnTimeoutSec(300, 60), 90);
     assert.equal(clampTurnTimeoutSec(undefined, 60), 60);
@@ -475,13 +497,9 @@ async function runSuite2MockInteractions() {
     assert.equal(attached.attached.threadId, "thr_persisted_999");
     assert.equal(attached.attached.model, "gpt-6.2-sol");
     assert.equal(attached.attached.reasoningEffort, "xhigh");
-    assert.equal(attached.attached.cwd, realpathSync(attachWorkspace));
+    assert.ok(samePath(attached.attached.cwd, attachWorkspace));
 
     // 5. Verify dead-PID pendingInteractions are ignored by PreInvocation and pruned on cleanup
-    const { pruneDeadPendingInteractions } = await import(
-      path.join(pluginRoot, "dist", "config.js")
-    );
-    const { JobStore } = await import(path.join(pluginRoot, "dist", "job-store.js"));
     const prevEnvDir = process.env.CODEX_ORCHESTRATOR_DATA_DIR;
     process.env.CODEX_ORCHESTRATOR_DATA_DIR = dataDir;
     try {
@@ -535,7 +553,7 @@ async function runSuite2MockInteractions() {
 
     console.log("SUITE 2 (Mock Approvals, Plan Choice, Sliced Wait, Attach & PID Cleanup): PASS");
   } finally {
-    mcp.close();
+    await mcp.close();
     rmSync(dataDir, { recursive: true, force: true });
   }
 }
@@ -559,19 +577,28 @@ function diagnosticKind(value) {
   return "unclassified";
 }
 
-function traceLiveAppServer(codexBin, traceFile) {
+const tracedMethods = new Set(["initialize", "initialized", "model/list", "thread/start", "thread/read",
+  "thread/resume", "thread/fork", "turn/start", "turn/steer", "turn/interrupt", "review/start", "turn/completed", "exitedReviewMode"]);
+const traceStatuses = ["inProgress", "interrupted", "completed", "failed", "idle", "notLoaded", "active", "systemError"];
+const terminalStatuses = ["completed", "interrupted", "failed"];
+
+function traceLiveAppServer(codexBin, traceFile, stopFile, processFile) {
+  const lifecycle = (event, cliPid) => appendFileSync(processFile, JSON.stringify({ event, proxyPid: process.pid, cliPid }) + "\n");
+  lifecycle("registered");
+  process.once("exit", () => lifecycle("closed"));
+  if (existsSync(stopFile)) return;
+
   const child = spawn(codexBin, ["app-server", "--listen", "stdio://"], { stdio: ["pipe", "pipe", "ignore"] });
+  if (child.pid) lifecycle("cli_spawned", child.pid);
+  child.once("exit", () => lifecycle("cli_closed", child.pid));
   const rpc = new Map();
-  const methods = new Set(["initialize", "initialized", "model/list", "thread/start", "thread/read",
-    "thread/resume", "thread/fork", "turn/start", "turn/steer", "turn/interrupt", "review/start"]);
-  const statuses = ["inProgress", "interrupted", "completed", "failed"];
-  const trace = (record) => appendFileSync(traceFile, JSON.stringify(record) + "\n");
+  const trace = (record) => appendFileSync(traceFile, JSON.stringify({ atMs: Date.now(), ...record }) + "\n");
   const parse = (line, observe) => {
     try { observe(JSON.parse(line)); } catch { /* The runtime handles malformed frames. */ }
   };
 
   readline.createInterface({ input: process.stdin }).on("line", (line) => parse(line, (msg) => {
-    if (!methods.has(msg?.method)) return;
+    if (!tracedMethods.has(msg?.method)) return;
     if (msg.id !== undefined) rpc.set(msg.id, msg.method);
     trace({ direction: "request", method: msg.method,
       threadId: msg.params?.threadId,
@@ -590,7 +617,7 @@ function traceLiveAppServer(codexBin, traceFile) {
         ...(msg.error && { rpcCode: Number.isInteger(msg.error.code) ? msg.error.code : undefined,
           diagnostic: diagnosticKind(msg.error.message) }),
         ...(method === "initialize" && result && {
-          homeMatches: result.codexHome === process.env.CODEX_HOME,
+          homeMatches: sameLivePath(result.codexHome, process.env.CODEX_HOME),
           userAgentPresent: typeof result.userAgent === "string" && result.userAgent.length > 0,
           platform: ["macos", "linux", "windows"].includes(result.platformOs) ? result.platformOs : "unknown",
         }),
@@ -602,13 +629,13 @@ function traceLiveAppServer(codexBin, traceFile) {
           ...(method !== "thread/read" && {
             sandbox: ["readOnly", "workspaceWrite", "dangerFullAccess", "externalSandbox"].includes(result.sandbox?.type)
               ? result.sandbox.type : undefined,
-            requestedCwdMatches: result.cwd === process.cwd() && result.thread?.cwd === process.cwd(),
+            requestedCwdMatches: sameLivePath(result.cwd, process.cwd()) && sameLivePath(result.thread?.cwd, process.cwd()),
           }),
         }),
         ...(method === "turn/steer" && typeof result?.turnId === "string" && { turnId: result.turnId }),
-        ...(result?.turn && statuses.includes(result.turn.status) && { turnId: result.turn.id, status: result.turn.status }),
+        ...(result?.turn && traceStatuses.includes(result.turn.status) && { turnId: result.turn.id, status: result.turn.status }),
       });
-    } else if (msg.method === "turn/completed" && statuses.includes(msg.params?.turn?.status)) {
+    } else if (msg.method === "turn/completed" && terminalStatuses.includes(msg.params?.turn?.status)) {
       const { threadId, turn } = msg.params;
       trace({ direction: "event", method: msg.method, threadId, turnId: turn.id, status: turn.status,
         reviewTextPresent: Array.isArray(turn.items) && turn.items.some((item) => item?.type === "exitedReviewMode" &&
@@ -620,13 +647,43 @@ function traceLiveAppServer(codexBin, traceFile) {
     }
   }));
 
+  let forceStop;
+  const stop = () => {
+    if (forceStop) return;
+    child.stdin.end();
+    forceStop = setTimeout(() => child.kill("SIGKILL"), 1500);
+  };
+  // Ask the proxy to join its CLI before MCP shutdown. SIGTERM can kill the proxy outright on Windows.
+  const poll = setInterval(() => { if (existsSync(stopFile)) stop(); }, 25);
   child.stdin.on("error", () => process.stdin.unpipe(child.stdin));
-  process.stdout.on("error", () => child.kill());
-  child.on("error", () => { process.stdin.destroy(); process.exitCode = 1; });
-  child.on("close", (code) => { process.stdin.destroy(); process.exitCode = code ?? 1; });
-  process.on("SIGTERM", () => child.kill());
-  process.stdin.pipe(child.stdin);
-  child.stdout.pipe(process.stdout);
+  process.stdin.on("end", stop);
+  process.stdout.on("error", stop);
+  process.on("SIGTERM", stop);
+  child.on("error", () => { process.exitCode = 1; });
+  child.on("close", (code) => {
+    clearInterval(poll);
+    clearTimeout(forceStop);
+    process.stdin.destroy();
+    process.exitCode = code ?? 1;
+  });
+  process.stdin.pipe(child.stdin, { end: false });
+  // Keep the proxy's stdout open until its CLI close handler has run.
+  child.stdout.pipe(process.stdout, { end: false });
+}
+
+function sameLivePath(a, b) {
+  return typeof a === "string" && a.length > 0 && typeof b === "string" && b.length > 0 && samePath(a, b);
+}
+
+function validateLiveBinary(codexBin, platform = process.platform) {
+  if (platform === "win32" && path.extname(codexBin).toLowerCase() !== ".exe") {
+    throw new LiveSmokeError("--codex-bin must point to a native Windows .exe (not a .cmd or .bat wrapper); use where.exe codex to locate it");
+  }
+}
+
+function delayCommand(seconds, suffix = "") {
+  return process.platform === "win32" ? `powershell.exe -NoProfile -NonInteractive -Command "Start-Sleep -Seconds ${seconds}"` :
+    `sleep ${seconds}${suffix}`;
 }
 
 function prepareLiveAuth(codexHome, authSource) {
@@ -667,6 +724,9 @@ function testLiveFixtureHelpers() {
   assert.doesNotThrow(() => assertLiveVersion("codex-cli 0.171.0", "0.171.0"));
   assert.doesNotThrow(() => assertLiveVersion("codex-cli 0.171.0"));
   assert.throws(() => assertLiveVersion("codex-cli 0.172.0", "0.171.0"), /Expected codex-cli 0\.171\.0/);
+  assert.throws(() => validateLiveBinary("codex.CMD", "win32"), /native Windows \.exe/);
+  assert.throws(() => validateLiveBinary("codex.bat", "win32"), /native Windows \.exe/);
+  assert.doesNotThrow(() => validateLiveBinary("codex.EXE", "win32"));
   assert.throws(() => assertLiveVersion("codex-cli 0.171.0", ""), /Invalid --expected-version/);
   const request = { direction: "request", method: "turn/steer", expectedTurnId: "probe" };
   const ack = { direction: "response", method: "turn/steer", turnId: "probe" };
@@ -677,6 +737,23 @@ function testLiveFixtureHelpers() {
   assert.ok(!hasSteerEvidence("UNSUPPORTED_CAPABILITY", "probe", [request, { ...unsupported, rpcCode: -32602 }]));
   assert.ok(hasSteerEvidence("accepted", "probe", [request, ack]));
   assert.ok(hasSteerEvidence("UNSUPPORTED_CAPABILITY", "probe", [request, unsupported]));
+  const registered = { event: "registered", proxyPid: 101 };
+  const spawned = { event: "cli_spawned", proxyPid: 101, cliPid: 102 };
+  const alive = () => true;
+  assert.deepEqual(proxyProcesses([], false, alive), { startupPending: false, pids: [] });
+  assert.deepEqual(proxyProcesses([], true, alive), { startupPending: true, pids: [] });
+  assert.deepEqual(proxyProcesses([registered], true, () => false), { startupPending: true, pids: [] });
+  assert.deepEqual(proxyProcesses([registered, spawned], true, alive), { startupPending: false, pids: [101, 102] });
+  const cliExit = { ...spawned, event: "cli_closed" };
+  assert.deepEqual(proxyProcesses([registered, spawned, cliExit], true, alive), { startupPending: false, pids: [101] });
+  const proxyExit = { ...spawned, event: "closed" };
+  assert.deepEqual(proxyProcesses([registered, spawned, cliExit, proxyExit], true, alive), { startupPending: false, pids: [] });
+  assert.deepEqual(proxyProcesses([registered, spawned, proxyExit], true, alive), { startupPending: false, pids: [102] });
+  assert.deepEqual(proxyProcesses([registered, proxyExit], true, alive), { startupPending: false, pids: [] });
+  assert.equal(formatLiveWait([{ atMs: 1000, direction: "response", method: "turn/start", status: "inProgress", prompt: "private" }], "running", 1250),
+    "last frame age=250 ms, direction=response, method=turn/start, status=inProgress; last MCP status=running");
+  assert.equal(formatLiveWait([{ atMs: 1000, direction: "private", method: "private", status: "private" }], "private", 1250),
+    "last frame age=250 ms, direction=unobserved, method=unobserved, status=unobserved; last MCP status=unobserved");
   const root = mkdtempSync(path.join(os.tmpdir(), "codex-orch-auth-fixture-"));
   const prior = process.env.CODEX_HOME;
   try {
@@ -700,56 +777,116 @@ function testLiveFixtureHelpers() {
   console.log("SUITE 3 (Offline Live Fixture Helpers): PASS");
 }
 
-function killLiveGroup(mcp) {
-  const pid = mcp?.child.pid;
-  if (!pid) return;
-  try { process.kill(process.platform === "win32" ? pid : -pid, "SIGKILL"); } catch { /* Already exited. */ }
-}
-
-async function stopLiveClient(mcp) {
-  mcp.child.stdin.end();
-  const timer = setTimeout(() => killLiveGroup(mcp), 3000);
+function readJsonLines(file) {
   try {
-    await mcp.closed;
-  } finally {
-    clearTimeout(timer);
-    killLiveGroup(mcp); // Cover a CLI that outlived its stdio proxy.
+    // A concurrent append may have written only part of the last record.
+    return readFileSync(file, "utf8").split("\n").slice(0, -1).filter(Boolean).map(JSON.parse);
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
   }
 }
 
+function processRunning(pid) {
+  if (!pid) return false;
+  try { process.kill(pid, 0); return true; } catch (error) {
+    if (error.code === "ESRCH") return false;
+    if (error.code === "EPERM") return true;
+    throw error;
+  }
+}
+
+function proxyProcesses(entries, expected, isRunning = processRunning) {
+  const proxies = new Map();
+  for (const { event, proxyPid, cliPid } of entries) {
+    if (event === "registered") proxies.set(proxyPid, {});
+    const proxy = proxies.get(proxyPid);
+    if (!proxy) continue;
+    if (event === "cli_spawned") proxy.cliPid = cliPid;
+    else if (event === "cli_closed") proxy.cliClosed = true;
+    else if (event === "closed") proxy.proxyClosed = true;
+  }
+  return {
+    // A missing registration or an unfinished spawn carries no proof that the CLI is gone.
+    startupPending: (expected && !entries.length) || [...proxies.values()].some(({ cliPid, cliClosed, proxyClosed }) =>
+      !cliPid && !cliClosed && !proxyClosed),
+    pids: [...proxies].flatMap(([proxyPid, { cliPid, cliClosed, proxyClosed }]) =>
+      [!proxyClosed && proxyPid, !cliClosed && cliPid].filter((pid) => pid && isRunning(pid))),
+  };
+}
+
+function formatLiveWait(trace, status, now = Date.now()) {
+  const last = trace.at(-1);
+  const direction = ["request", "response", "event"].includes(last?.direction) ? last.direction : "unobserved";
+  const method = tracedMethods.has(last?.method) ? last.method : "unobserved";
+  const frameStatus = traceStatuses.includes(last?.status) ? last.status : "unobserved";
+  const age = Number.isSafeInteger(last?.atMs) ? Math.max(0, now - last.atMs) + " ms" : "unobserved";
+  const mcpStatus = [...terminalStatuses, "running", "awaiting_interaction", "cancelling"].includes(status) ? status : "unobserved";
+  return `last frame age=${age}, direction=${direction}, method=${method}, status=${frameStatus}; last MCP status=${mcpStatus}`;
+}
+
+async function waitForProxyExit(mcp, timeoutMs) {
+  const pending = () => {
+    const { startupPending, pids } = proxyProcesses(readJsonLines(mcp.processFile), mcp.proxyExpected);
+    return startupPending || pids.length > 0;
+  };
+  const deadline = performance.now() + timeoutMs;
+  while (pending() && performance.now() < deadline) await delay(25);
+  return !pending();
+}
+
+async function stopLiveClient(mcp) {
+  writeFileSync(mcp.stopFile, "");
+  if (!await waitForProxyExit(mcp, 2500) && process.platform !== "win32") {
+    const { pid, exitCode, signalCode } = mcp.child;
+    // Only force the group we started. Journal PIDs can be reused after exit.
+    if (pid && exitCode === null && signalCode === null) {
+      try { process.kill(-pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+    }
+  }
+  // Windows stops through the file, stdin EOF, and owned ChildProcess handles. Never kill a journal PID.
+  await mcp.close();
+  liveCheck(await waitForProxyExit(mcp, 2500), "Live proxy or CLI exit could not be verified; fixture retained");
+}
+
 async function runSuite3LiveE2E(codexBin, expectedVersion) {
+  validateLiveBinary(codexBin);
   const authSource = liveAuthSource();
   const fixture = realpathSync(mkdtempSync(path.join(os.tmpdir(), "codex-orch-live-")));
   const dataDir = path.join(fixture, "plugin-data");
   const codexHome = path.join(fixture, "codex-home");
   const workspace = path.join(fixture, "repo");
   const traceFile = path.join(fixture, "protocol.jsonl");
+  const gitConfig = path.join(fixture, "gitconfig");
+  const gitHooks = path.join(fixture, "hooks");
   const conversationId = "conv-live";
   const cliScript = fileURLToPath(import.meta.url);
   const env = {
-    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(GIT_|CODEX_|PLUGIN_DATA$|ANTIGRAVITY_)/.test(name))),
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(GIT_|CODEX_|PLUGIN_DATA$|ANTIGRAVITY_)/i.test(name))),
     GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: os.devNull,
+    GIT_CONFIG_GLOBAL: gitConfig,
     CODEX_ORCHESTRATOR_DATA_DIR: dataDir,
     PLUGIN_DATA: dataDir,
     CODEX_HOME: codexHome,
     CODEX_BIN: codexBin,
     CODEX_APP_SERVER_CMD: process.execPath,
-    CODEX_APP_SERVER_ARGS: JSON.stringify([cliScript, "__live_app_server", codexBin, traceFile]),
   };
   let mcp;
+  let lastMcpStatus;
+  let primaryError;
   let interrupted = false;
   const abort = () => {
     interrupted = true;
-    killLiveGroup(mcp);
+    if (mcp) writeFileSync(mcp.stopFile, "");
   };
   process.on("SIGINT", abort);
   process.on("SIGTERM", abort);
   let step = "fixture";
   const report = (message) => console.log("LIVE " + message);
-  const journal = () => readFileSync(traceFile, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+  const journal = () => readJsonLines(traceFile);
   const count = (method) => journal().filter((event) => event.direction === "request" && event.method === method).length;
   const safely = async (name, args) => {
+    if (name === "codex_models" || name === "codex_turn" || name === "codex_review") mcp.proxyExpected = true;
     const response = await mcp.toolResponse(name, args);
     if (response.isError) {
       const code = response.body?.code;
@@ -757,6 +894,7 @@ async function runSuite3LiveE2E(codexBin, expectedVersion) {
       const kind = diagnosticKind(response.body?.message ?? response.body?.error);
       throw new LiveSmokeError(name + " " + safeCode + " (" + kind + ")");
     }
+    if (response.body?.status !== undefined) lastMcpStatus = response.body.status;
     return response.body;
   };
   const scoped = (tool, args) => safely(tool, { conversation_id: conversationId, ...args });
@@ -765,14 +903,17 @@ async function runSuite3LiveE2E(codexBin, expectedVersion) {
     request_id: requestId, cwd: workspace, role: "dev", prompt, timeout_sec: timeoutSec,
   });
   const savedResult = (jobId) => scoped("codex_result", { job_id: jobId });
-  const terminalStatuses = ["completed", "interrupted", "failed"];
   const awaitTerminal = async (value) => {
+    lastMcpStatus = value.status;
     liveCheck(value.job_id && value.turnId, "Submission did not return a job and turn ID");
-    for (let slice = 0; !terminalStatuses.includes(value.status) && slice < 6; slice++) {
+    // Remote model queues can outlast the offline timing budget. Keep each wait bounded.
+    for (let slice = 0; !terminalStatuses.includes(value.status) && slice < 16; slice++) {
       liveCheck(value.status !== "awaiting_interaction", "Fixture turn unexpectedly needs approval or user input");
       value = await session("wait", { job_id: value.job_id, timeout_sec: 15 });
     }
-    liveCheck(terminalStatuses.includes(value.status), "No terminal result after the bounded wait");
+    if (!terminalStatuses.includes(value.status)) {
+      throw new McpTimeoutError("No terminal result after the bounded wait");
+    }
     return value;
   };
   const completed = (value) => {
@@ -781,8 +922,13 @@ async function runSuite3LiveE2E(codexBin, expectedVersion) {
   };
   const startMcp = async (label) => {
     liveCheck(!interrupted, "Interrupted");
-    mcp = new McpClient(env, { cwd: workspace, timeoutMs: 160_000, inheritEnv: false, diagnostics: false,
+    const stopFile = path.join(fixture, label + "-stop");
+    const processFile = path.join(fixture, label + "-processes.jsonl");
+    mcp = new McpClient({ ...env, CODEX_APP_SERVER_ARGS: JSON.stringify([cliScript, "__live_app_server", codexBin, traceFile, stopFile, processFile]) },
+    { cwd: workspace, timeoutMs: 160_000, inheritEnv: false, diagnostics: false,
       detached: process.platform !== "win32" });
+    Object.assign(mcp, { stopFile, processFile });
+    lastMcpStatus = undefined;
     const init = await mcp.rpc("initialize", {
       protocolVersion: "2025-06-18", clientInfo: { name: "live-e2e", version: "1" }, capabilities: {},
     });
@@ -804,12 +950,19 @@ async function runSuite3LiveE2E(codexBin, expectedVersion) {
   const terminalEvidence = (value) => journal().some((item) => item.turnId === value.turnId &&
     item.status === value.status && (item.method === "turn/completed" || item.method === "turn/start"));
   try {
-    for (const dir of [dataDir, codexHome, workspace]) mkdirSync(dir, { mode: 0o700 });
+    for (const dir of [dataDir, codexHome, workspace, gitHooks]) mkdirSync(dir, { mode: 0o700 });
     writeFileSync(traceFile, "", { mode: 0o600 });
+    writeFileSync(gitConfig, "", { mode: 0o600 });
 
-    const git = (...args) => execFileSync("git", ["-c", "core.hooksPath=" + os.devNull, ...args], {
-      cwd: workspace, env, stdio: ["ignore", "pipe", "ignore"],
-    });
+    const git = (...args) => {
+      const command = ["-c", "core.hooksPath=" + gitHooks, ...args];
+      try {
+        return execFileSync("git", command, { cwd: workspace, env, stdio: ["ignore", "pipe", "pipe"] });
+      } catch (error) {
+        throw new LiveSmokeError(`git ${command.map((arg) => JSON.stringify(arg)).join(" ")} failed ` +
+          `(exit ${error.status ?? error.signal ?? error.code ?? "unavailable"}): ${error.stderr?.toString().trim() || "no stderr"}`);
+      }
+    };
     git("init", "--quiet");
     const fixtureFile = path.join(workspace, "fixture.js");
     writeFileSync(fixtureFile, "export function double(value) { return value * 2; }\n");
@@ -901,7 +1054,7 @@ async function runSuite3LiveE2E(codexBin, expectedVersion) {
     const readAt = attachWire.findIndex((event) => event.method === "thread/read" && event.threadId === dev1.threadId &&
       event.includeTurns === false);
     const resumeAt = attachWire.findIndex((event) => event.method === "thread/resume" && event.threadId === dev1.threadId);
-    liveCheck(attached.attached?.threadId === dev1.threadId && attached.attached.cwd === workspace &&
+    liveCheck(attached.attached?.threadId === dev1.threadId && sameLivePath(attached.attached.cwd, workspace) &&
       readAt >= 0 && resumeAt > readAt, "Metadata-only read and resume did not verify the attached binding");
     const readStatus = journal().slice(attachAt).find((event) => event.direction === "response" && event.method === "thread/read")?.status;
     const resumedStatus = journal().slice(attachAt).find((event) => event.direction === "response" && event.method === "thread/resume")?.status;
@@ -920,7 +1073,7 @@ async function runSuite3LiveE2E(codexBin, expectedVersion) {
     while (probes < 3 && !evidence) {
       probes++;
       const from = journal().length;
-      const command = probes === 1 ? "sleep 8" : "sleep 12 && printf STEER_READY";
+      const command = probes === 1 ? delayCommand(process.platform === "win32" ? 12 : 8) : delayCommand(12, " && printf STEER_READY");
       const steerTurn = await submit("steer-turn-" + probes,
         `In this disposable workspace run exactly the safe command ${command} once, wait for it, then reply STEER_BASE. Do not edit files.`, 1);
       const steer = await mcp.toolResponse("codex_steer", {
@@ -945,7 +1098,7 @@ async function runSuite3LiveE2E(codexBin, expectedVersion) {
     step = "interrupt terminal evidence";
     const priorInterrupts = count("turn/interrupt");
     const interruptTurn = await submit("interrupt-turn",
-      "In this disposable workspace run exactly the safe command sleep 12 once, wait for it, then reply INTERRUPT_DONE. Do not edit files.", 1);
+      `In this disposable workspace run exactly the safe command ${delayCommand(12)} once, wait for it, then reply INTERRUPT_DONE. Do not edit files.`, 1);
     let requested = interruptTurn;
     if (!terminalStatuses.includes(interruptTurn.status)) {
       const response = await mcp.toolResponse("codex_session", {
@@ -983,7 +1136,8 @@ async function runSuite3LiveE2E(codexBin, expectedVersion) {
     const lineage = child.forkedFromId;
     liveCheck(lineage == null || (typeof lineage === "string" && lineage.toLowerCase() === requests[0].threadId.toLowerCase()),
       "Fork wire response claimed a different parent");
-    liveCheck(!fork.isError && id.toLowerCase() === fork.body.forked?.threadId && child.requestedCwdMatches,
+    liveCheck(!fork.isError && id.toLowerCase() === fork.body.forked?.threadId && child.requestedCwdMatches &&
+      sameLivePath(fork.body.forked?.cwd, workspace),
     "Fork did not commit the distinct idle child observed on the wire");
     liveCheck(isDeepStrictEqual(fork.body, await session("fork", { role: "dev", cwd: workspace, request_id: "fork-lifecycle" })) &&
       journal().slice(forkAt).filter((item) => item.direction === "request" && item.method === "thread/fork").length === 1,
@@ -993,25 +1147,31 @@ async function runSuite3LiveE2E(codexBin, expectedVersion) {
 
     report("SUITE 3 PASS");
   } catch (error) {
-    const message = interrupted ? "Interrupted" : error instanceof LiveSmokeError ? error.message : "Unexpected harness or process failure";
-    throw new LiveSmokeError(step + " — " + message);
+    primaryError = error;
+    const timeoutTrace = () => { try { return journal(); } catch { return []; } };
+    const message = interrupted ? "Interrupted" : error instanceof McpTimeoutError ?
+      error.message + " (" + formatLiveWait(timeoutTrace(), lastMcpStatus) + ")" :
+      error instanceof LiveSmokeError ? error.message : "Unexpected harness or process failure";
+    primaryError = new LiveSmokeError(step + " — " + message);
+    throw primaryError;
   } finally {
     try {
       if (mcp) await stopLiveClient(mcp);
+      rmSync(fixture, { recursive: true, force: true });
+    } catch (error) {
+      if (!primaryError) throw error;
+      const detail = error instanceof LiveSmokeError ? error.message : "Unexpected cleanup failure";
+      console.error("SUITE 3 CLEANUP FAIL — " + detail);
     } finally {
-      try {
-        rmSync(fixture, { recursive: true, force: true });
-      } finally {
-        process.off("SIGINT", abort);
-        process.off("SIGTERM", abort);
-      }
+      process.off("SIGINT", abort);
+      process.off("SIGTERM", abort);
     }
   }
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (sameLivePath(process.argv[1], fileURLToPath(import.meta.url))) {
   if (process.argv[2] === "__live_app_server") {
-    traceLiveAppServer(process.argv[3], process.argv[4]);
+    traceLiveAppServer(...process.argv.slice(3));
   } else {
     await main();
   }

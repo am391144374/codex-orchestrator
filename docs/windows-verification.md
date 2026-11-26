@@ -34,7 +34,10 @@ agy --version
 
 ~~~powershell
 $Repo = (Get-Location).Path
-$NodeExe = (Get-Command node.exe -ErrorAction Stop).Source
+$NodeVersionPath = node -p "process.execPath"
+if ($LASTEXITCODE -ne 0 -or -not $NodeVersionPath) { throw 'cannot resolve the Node executable' }
+$NodeExe = $NodeVersionPath.Trim()
+if (-not (Test-Path -LiteralPath $NodeExe -PathType Leaf)) { throw 'Node executable is missing' }
 $TempBase = (Resolve-Path -LiteralPath $env:TEMP).Path
 $Volume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($TempBase))
 if ($Volume.DriveFormat -ne 'NTFS') { throw 'Use a local NTFS TEMP directory' }
@@ -123,6 +126,8 @@ $SuiteEnd = (Select-String -LiteralPath $OfflineLog -Pattern 'SUITE 4 .*PASS' | 
 `npm test` 只运行离线子进程。预期四套输出包含 `SUITE 1 (Hooks): PASS`、`SUITE 2 (Mock Approvals, Plan Choice, Sliced Wait, Attach & PID Cleanup): PASS`、`SUITE 3 (Offline Live Fixture Helpers): PASS` 和 `SUITE 4 (Storage and Transport Fault Recovery): PASS (158/158)`。可靠性部分应有 `F01 PASS` 至 `F12 PASS`，末尾为 `12/12 cases passed`，macOS 基线有 93 条子用例通过。如果出现平台条件下的 `SKIP`，记录条目及原因，用原生专项补充证据。通常预留约 1 分钟，I/O 较慢或有实时扫描时可能更久。
 
 默认大小写不敏感的 NTFS 上应出现 `PASS Hook case-insensitive workspace and missing artifact paths` 和 `PASS cross-process-case-insensitive-workspace`。如果跳过，在默认大小写不敏感的 NTFS 目录重测。
+
+Windows 上，目录别名使用 Junction。SUITE 1 与 F07、F08、F09 的 Junction 覆盖仍须通过。只有 SUITE 1 检测到文件符号链接创建失败且错误为 `EPERM` 时，才会打印 `SKIP Hook file symlinks (dangling, chain, loop)`。在有文件符号链接权限的测试窗口重跑 `node scripts/test-e2e.mjs unit`，可补齐这三项。遇到 F11 失败时，可在同一个隔离窗口单独执行 `node scripts/test-reliability.mjs F11`。预期包含 `PASS app-server-stdout-eof-retires-generation`、`PASS retired-generation-frame` 和 `1/1 cases passed`。
 
 ## 阶段三：Windows 原生专项
 
@@ -249,9 +254,11 @@ for (const name of ["junction", "directory-symlink"]) {
 
 ~~~powershell
 $StageData = $env:CODEX_ORCHESTRATOR_DATA_DIR
-$env:CODEX_ORCHESTRATOR_DATA_DIR = Join-Path $Fixture 'lock-data'
-$Worker = Join-Path $Fixture 'lock-worker.mjs'
-$Ready = Join-Path $Fixture 'lock-ready'
+$LockRun = Join-Path $Fixture ('lock-run-' + [Guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $LockRun
+$env:CODEX_ORCHESTRATOR_DATA_DIR = Join-Path $LockRun 'lock-data'
+$Worker = Join-Path $LockRun 'lock-worker.mjs'
+$Ready = Join-Path $LockRun 'lock-ready'
 $Lock = Join-Path $env:CODEX_ORCHESTRATOR_DATA_DIR 'state.lock'
 $env:CODEX_ORCH_LOCK_READY = $Ready
 @'
@@ -443,7 +450,7 @@ if (-not (Test-Path -LiteralPath $CodexExe -PathType Leaf) -or [IO.Path]::GetExt
 if ($LASTEXITCODE -ne 0) { throw 'codex.exe version check failed' }
 ~~~
 
-若只找到 `codex.cmd`，定位其安装对应的原生 `codex.exe`。PowerShell 能运行包装器仅说明当前 shell 能解析它。本版测试的版本检查使用 `execFileSync`，App Server 使用无 shell 的 `spawn`，请选择可直接执行的二进制。参见 [Node.js：在 Windows 上创建批处理子进程](https://nodejs.org/api/child_process.html#spawning-bat-and-cmd-files-on-windows)。
+若只找到 `codex.cmd`，定位其安装对应的原生 `codex.exe`。PowerShell 能运行包装器仅说明当前 shell 能解析它。验证脚本会提前拒绝 `.cmd` 和 `.bat`，版本检查使用 `execFileSync`，App Server 使用无 shell 的 `spawn`。阶段四使用普通用户窗口即可，按仓库、二进制和临时目录的正常访问权限运行。参见 [Node.js：在 Windows 上创建批处理子进程](https://nodejs.org/api/child_process.html#spawning-bat-and-cmd-files-on-windows)。
 
 需要联网并在隔离的 `CODEX_HOME` 中准备有效文件凭据。若还没有，可执行下面的隔离登录命令。保持本窗口的 `CODEX_HOME` 指向 `auth-source`。
 
@@ -458,7 +465,7 @@ $LiveExit = $LASTEXITCODE
 if ($LiveExit -ne 0) { throw "live suite failed with exit $LiveExit" }
 ~~~
 
-脚本从当前 `CODEX_HOME` 复制 `auth.json` 到本轮独立的 Codex home，并写入最小配置。它还为 App Server、MCP 数据和含未提交差异的 Git 仓库创建独立夹具。应以 exit 0 和 `LIVE SUITE 3 PASS` 为准。给模型请求预留数分钟。
+脚本从当前 `CODEX_HOME` 复制 `auth.json` 到本轮独立的 Codex home，并写入最小配置。它为 App Server、MCP 数据和含未提交差异的 Git 仓库创建独立夹具。Git 使用夹具内的空配置文件和空 hooks 目录，禁用系统配置，并过滤继承的 `GIT_*` 变量。Git 失败时会显示具体命令、退出码和 stderr。应以 exit 0 和 `LIVE SUITE 3 PASS` 为准。提交响应后，每轮最多再等待 16 个 15 秒切片。
 
 | # | 记录的断言或观察 |
 | --- | --- |
@@ -473,7 +480,7 @@ if ($LiveExit -ne 0) { throw "live suite failed with exit $LiveExit" }
 | 9 | 有且只有一条 `turn/interrupt`，同一轮得到可验证的 `interrupted` 或 `completed` 终态，读取结果一致 |
 | 10 | Fork 请求父 ID 正确，返回独立 UUIDv7 和可启动状态。有 `forkedFromId` 时必须匹配。记录 `lineage=matched` 或 `unreported`。以相同请求 ID 重放时复用结果，新增 fork RPC 为 0 |
 
-若 Windows 默认 shell 无法执行脚本探针中的 `sleep` 或 `printf`，或模型过快结束使线上 steer/interrupt 未观测，记录实际失败阶段和 shell。根据当前 Codex CLI 支持的 shell 环境调整隔离测试环境后重跑。
+Windows 上的 steer 和 interrupt 探针显式使用 `powershell.exe -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 12"`。若命令无法启动，或模型过快结束使线上 steer/interrupt 未观测，记录实际失败阶段和 shell，再检查隔离环境中的 `powershell.exe` 是否可用后重跑。
 
 ## 阶段五：清理与排查
 

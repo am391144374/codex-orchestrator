@@ -1,10 +1,12 @@
-import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, closeSync, readFileSync } from "node:fs";
+import { Socket } from "node:net";
 import readline from "node:readline";
 
 const options = JSON.parse(process.env.CODEX_ORCH_MOCK_OPTIONS || "{}");
 const { name = "mock", transcript, control, faults = {}, cwd, threads: seedThreads = {} } = options;
+// The EOF fixture wires a separately closable OS pipe to the transport's stdout.
+const stdout = options.stdoutFd ? new Socket({ fd: options.stdoutFd, readable: false, writable: true }) : process.stdout;
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const threads = new Map(Object.entries(seedThreads));
 const turns = new Map();
@@ -21,12 +23,12 @@ function trace(direction, message) {
 
 function send(...messages) {
   for (const message of messages) trace("out", message);
-  process.stdout.write(messages.map((message) => JSON.stringify(message) + "\n").join(""));
+  stdout.write(messages.map((message) => JSON.stringify(message) + "\n").join(""));
 }
 
 function raw(line) {
   trace("raw", line);
-  process.stdout.write(line + "\n");
+  stdout.write(line + "\n");
 }
 
 const result = (id, value) => ({ jsonrpc: "2.0", id, result: value });
@@ -318,10 +320,6 @@ function receive(message) {
     dispatch(message);
     rl.pause();
     trace("fault", "stdin paused");
-  } else if (mode === "exitWithTail") {
-    // Keep the retired generation's stdout open until the driver releases a frame.
-    spawn(process.execPath, [process.argv[1], "--tail"], { stdio: ["ignore", "inherit", "ignore"] }).unref();
-    process.exit(42);
   } else {
     if (mode === "malformed") {
       raw("{bad JSON");
@@ -346,15 +344,11 @@ function applyControl(command) {
     const turn = turns.get(turnId);
     if (!turn) throw new Error(`No turn named ${turnId}`);
     send(...complete(turn, command));
-    process.stdout.write("", () => process.exit(0));
+    stdout.write("", () => process.exit(0));
   } else if (action === "stdoutEof") {
-    process.stdout.end(() => {
-      try {
-        closeSync(1);
-      } catch (error) {
-        if (error.code !== "EBADF") throw error;
-      }
-    });
+    if (!options.stdoutFd) throw new Error("stdoutEof requires a dedicated protocol pipe");
+    // Close the writer but keep stdin and the control loop alive until the transport stops us.
+    stdout.end(() => stdout.destroy());
   } else if (action === "resolve") {
     resolved(threadId, requestId);
   } else if (action === "question") {
@@ -374,8 +368,6 @@ function applyControl(command) {
     rl.resume();
   } else if (action === "exit") {
     process.exit(command.code ?? 42);
-  } else if (action === "retiredFrames") {
-    return;
   } else {
     throw new Error(`Unknown control action ${action}`);
   }
@@ -389,21 +381,9 @@ function pollControl(apply) {
   }
 }
 
-if (process.argv[2] === "--tail") {
-  let poll;
-  const limit = setTimeout(() => clearInterval(poll), 5000);
-  poll = setInterval(() => pollControl((command) => {
-    if (command.action !== "retiredFrames") return;
-    send(...command.messages);
-    trace("control", command);
-    clearInterval(poll);
-    clearTimeout(limit);
-  }), 10);
-} else {
-  const poll = control && setInterval(() => pollControl(applyControl), 10);
-  rl.on("line", (line) => {
-    if (line.trim()) receive(JSON.parse(line));
-  });
-  rl.on("close", () => clearInterval(poll));
-  trace("ready", name);
-}
+const poll = control && setInterval(() => pollControl(applyControl), 10);
+rl.on("line", (line) => {
+  if (line.trim()) receive(JSON.parse(line));
+});
+rl.on("close", () => clearInterval(poll));
+trace("ready", name);
