@@ -366,6 +366,49 @@ const tests = [
     assert.equal((await fresh.runTurn({ conversationId: "unrelated-good", role: "dev", cwd: siblingWorkspace(f, "outside"),
       prompt: "Snapshot remains usable" })).status, "completed");
   }]),
+  ["fresh thread settings mismatch is sanitized and leaves turn/start unsent", async (f) => {
+    await handleToolCall("codex_config", { action: "set_role", role: "dev", sandbox: "workspace-write" }, f.client);
+    f.plan.onThreadStart = (reply) => ({ ...reply, sandbox: { type: "readOnly" } });
+    let failure;
+    await rejected(f.submit(), "DISPATCH_UNKNOWN", (error) => {
+      failure = error;
+      return error.requires_reconcile === true && error.retryable === false &&
+        error.message.includes("sandbox expected=workspace-write actual=readOnly") &&
+        error.message.includes("thread/start acknowledged, turn/start unsent");
+    });
+    assert.equal(f.count("turn/start"), 0);
+    assert.deepEqual(f.state().conversations[conversationId].roles, {});
+    assert.match(failure.message, /sandbox expected=workspace-write actual=readOnly/);
+  }],
+  ["fresh thread settings mismatch redacts untrusted values", async (f) => {
+    await handleToolCall("codex_config", { action: "set_role", role: "dev", sandbox: "workspace-write" }, f.client);
+    const secret = "secret-token\nwith-control";
+    f.plan.onThreadStart = (reply) => ({ ...reply, sandbox: { type: secret }, approvalPolicy: secret });
+    let failure;
+    await rejected(f.submit(), "DISPATCH_UNKNOWN", (error) => {
+      failure = error;
+      return error.requires_reconcile === true && error.message.includes("sandbox expected=workspace-write actual=other") &&
+        error.message.includes("approvalPolicy expected=untrusted actual=other");
+    });
+    assert.equal(f.count("turn/start"), 0);
+    assert.doesNotMatch(failure.message, /secret-token|with-control/);
+  }],
+  ["fresh thread settings mismatch redacts malicious model values in durable failure", async (f) => {
+    const maliciousModel = "gpt-sk_live_secret-token";
+    f.plan.onThreadStart = (reply) => ({ ...reply, model: maliciousModel });
+    let failure;
+    await rejected(f.submit(), "DISPATCH_UNKNOWN", (error) => {
+      failure = error;
+      return error.requires_reconcile === true && error.retryable === false &&
+        error.message.includes("model expected=configured actual=other") &&
+        !error.message.includes(maliciousModel) && !error.message.includes("sk_live");
+    });
+    const job = f.state().jobs.entries[f.job().jobId];
+    assert.equal(f.count("turn/start"), 0);
+    assert.match(failure.message, /model expected=configured actual=other/);
+    assert.doesNotMatch(JSON.stringify(job), /gpt-sk_live_secret-token|sk_live/);
+    assert.doesNotMatch(JSON.stringify(f.state()), /gpt-sk_live_secret-token|sk_live/);
+  }],
   ...["active", "systemError", undefined].map((status) => ["fresh start with " + (status ?? "missing status") + " holds scope without publishing", async (f) => {
     const extra = siblingWorkspace(f, "reported-root");
     f.plan.onThreadStart = (reply) => ({ ...reply, runtimeWorkspaceRoots: [extra],

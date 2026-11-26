@@ -577,6 +577,21 @@ function diagnosticKind(value) {
   return "unclassified";
 }
 
+function sanitizedRoleMismatch(value) {
+  const detail = typeof value === "string" ? value : "";
+  if (!/thread settings differ from the role binding/i.test(detail)) return "";
+  const valuePattern = "(?:missing|other|configured|readOnly|workspaceWrite|dangerFullAccess|externalSandbox|read-only|workspace-write|danger-full-access|untrusted|on-request|never|none|minimal|low|medium|high|xhigh|max)";
+  const pattern = new RegExp(`\\b(model|sandbox|approvalPolicy|reasoningEffort) expected=(${valuePattern}) actual=(${valuePattern})`, "g");
+  const fields = [...detail.matchAll(pattern)].slice(0, 4).map((match) =>
+    `${match[1]} expected=${match[2]} actual=${match[3]}`);
+  return fields.length ? fields.join(", ") : "sanitized detail unavailable";
+}
+
+function liveErrorDetail(value) {
+  const mismatch = sanitizedRoleMismatch(value);
+  return mismatch ? `ROLE_SETTINGS_MISMATCH ${mismatch}` : diagnosticKind(value);
+}
+
 const tracedMethods = new Set(["initialize", "initialized", "model/list", "thread/start", "thread/read",
   "thread/resume", "thread/fork", "turn/start", "turn/steer", "turn/interrupt", "review/start", "turn/completed", "exitedReviewMode"]);
 const traceStatuses = ["inProgress", "interrupted", "completed", "failed", "idle", "notLoaded", "active", "systemError"];
@@ -686,15 +701,23 @@ function delayCommand(seconds, suffix = "") {
     `sleep ${seconds}${suffix}`;
 }
 
-function prepareLiveAuth(codexHome, authSource) {
+function prepareLiveAuth(codexHome, authSource, platform = process.platform) {
   try {
     copyFileSync(path.join(authSource, "auth.json"), path.join(codexHome, "auth.json"), constants.COPYFILE_EXCL);
     chmodSync(path.join(codexHome, "auth.json"), 0o600);
   } catch (error) {
     if (error.code !== "ENOENT") throw new LiveSmokeError("Could not copy the authentication file to the isolated home");
   }
-  writeFileSync(path.join(codexHome, "config.toml"),
-    'cli_auth_credentials_store = "file"\ncheck_for_update_on_startup = false\nweb_search = "disabled"\n', { mode: 0o600 });
+  const config = 'cli_auth_credentials_store = "file"\ncheck_for_update_on_startup = false\nweb_search = "disabled"\n' +
+    (platform === "win32" ? '\n[windows]\nsandbox = "unelevated"\n' : "");
+  writeFileSync(path.join(codexHome, "config.toml"), config, { mode: 0o600 });
+}
+
+function validateDevSandbox(value = "workspace-write") {
+  if (value !== "workspace-write" && value !== "danger-full-access") {
+    throw new LiveSmokeError("Invalid --dev-sandbox. Expected workspace-write or danger-full-access");
+  }
+  return value;
 }
 
 function liveAuthSource() {
@@ -728,6 +751,18 @@ function testLiveFixtureHelpers() {
   assert.throws(() => validateLiveBinary("codex.bat", "win32"), /native Windows \.exe/);
   assert.doesNotThrow(() => validateLiveBinary("codex.EXE", "win32"));
   assert.throws(() => assertLiveVersion("codex-cli 0.171.0", ""), /Invalid --expected-version/);
+  assert.equal(validateDevSandbox(), "workspace-write");
+  assert.equal(validateDevSandbox("danger-full-access"), "danger-full-access");
+  assert.throws(() => validateDevSandbox("read-only"), /Invalid --dev-sandbox/);
+  assert.equal(sanitizedRoleMismatch(
+    "App Server thread settings differ from the role binding (sandbox expected=workspace-write actual=readOnly, approvalPolicy expected=never actual=other)"),
+  "sandbox expected=workspace-write actual=readOnly, approvalPolicy expected=never actual=other");
+  assert.equal(liveErrorDetail("App Server thread settings differ from the role binding (sandbox expected=workspace-write actual=readOnly)"),
+    "ROLE_SETTINGS_MISMATCH sandbox expected=workspace-write actual=readOnly");
+  assert.doesNotMatch(sanitizedRoleMismatch("App Server thread settings differ from the role binding (sandbox expected=workspace-write actual=secret-token)"),
+    /secret-token/);
+  assert.doesNotMatch(sanitizedRoleMismatch("App Server thread settings differ from the role binding (model expected=configured actual=gpt-sk_live_secret-token)"),
+    /gpt-sk_live_secret-token|sk_live/);
   const request = { direction: "request", method: "turn/steer", expectedTurnId: "probe" };
   const ack = { direction: "response", method: "turn/steer", turnId: "probe" };
   const unsupported = { direction: "response", method: "turn/steer", rpcCode: -32601 };
@@ -765,10 +800,15 @@ function testLiveFixtureHelpers() {
     writeFileSync(path.join(source, "auth.json"), dummyAuth);
     writeFileSync(path.join(source, "session-fixture"), "must not be copied");
     process.env.CODEX_HOME = source;
-    prepareLiveAuth(destination, liveAuthSource());
+    prepareLiveAuth(destination, liveAuthSource(), "darwin");
     assert.equal(readFileSync(path.join(destination, "auth.json"), "utf8"), dummyAuth);
+    assert.doesNotMatch(readFileSync(path.join(destination, "config.toml"), "utf8"), /\[windows\]/);
     if (process.platform !== "win32") assert.equal(statSync(path.join(destination, "auth.json")).mode & 0o777, 0o600);
     assert.throws(() => statSync(path.join(destination, "session-fixture")), { code: "ENOENT" });
+    const windowsDestination = path.join(root, "windows-home");
+    mkdirSync(windowsDestination);
+    prepareLiveAuth(windowsDestination, liveAuthSource(), "win32");
+    assert.match(readFileSync(path.join(windowsDestination, "config.toml"), "utf8"), /\[windows\]\s*sandbox = "unelevated"/);
   } finally {
     if (prior === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prior;
@@ -849,7 +889,8 @@ async function stopLiveClient(mcp) {
   liveCheck(await waitForProxyExit(mcp, 2500), "Live proxy or CLI exit could not be verified; fixture retained");
 }
 
-async function runSuite3LiveE2E(codexBin, expectedVersion) {
+async function runSuite3LiveE2E(codexBin, expectedVersion, devSandbox = "workspace-write") {
+  validateDevSandbox(devSandbox);
   validateLiveBinary(codexBin);
   const authSource = liveAuthSource();
   const fixture = realpathSync(mkdtempSync(path.join(os.tmpdir(), "codex-orch-live-")));
@@ -891,7 +932,7 @@ async function runSuite3LiveE2E(codexBin, expectedVersion) {
     if (response.isError) {
       const code = response.body?.code;
       const safeCode = typeof code === "string" && /^[A-Z_]{2,45}$/.test(code) ? code : "TOOL_ERROR";
-      const kind = diagnosticKind(response.body?.message ?? response.body?.error);
+      const kind = liveErrorDetail(response.body?.message ?? response.body?.error);
       throw new LiveSmokeError(name + " " + safeCode + " (" + kind + ")");
     }
     if (response.body?.status !== undefined) lastMcpStatus = response.body.status;
@@ -976,7 +1017,7 @@ async function runSuite3LiveE2E(codexBin, expectedVersion) {
     const version = execFileSync(codexBin, ["--version"], { cwd: workspace, env, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
     assertLiveVersion(version, expectedVersion);
     report("binary=" + codexBin + " version=" + version + (expectedVersion ? " (exact version verified)" : ""));
-    prepareLiveAuth(codexHome, authSource);
+    prepareLiveAuth(codexHome, authSource, process.platform);
     await startMcp("initial");
 
     step = "model discovery and config";
@@ -986,7 +1027,7 @@ async function runSuite3LiveE2E(codexBin, expectedVersion) {
     const devModel = catalog.find((model) => model.model === "gpt-6.2-sol")
       ?? catalog.find((model) => model.isDefault) ?? catalog[0];
     const reviewModel = catalog.find((model) => model.model === "gpt-6.2-astra") ?? devModel;
-    for (const [role, model, sandbox] of [["dev", devModel, "workspace-write"], ["review", reviewModel, "read-only"]]) {
+    for (const [role, model, sandbox] of [["dev", devModel, devSandbox], ["review", reviewModel, "read-only"]]) {
       const effort = model.supportedReasoningEfforts.find(({ effort }) => effort === "low")?.effort ?? model.defaultReasoningEffort;
       const updated = await safely("codex_config", {
         action: "set_role", role, model: model.model.toUpperCase(), sandbox, approval_policy: "never",
@@ -995,7 +1036,8 @@ async function runSuite3LiveE2E(codexBin, expectedVersion) {
       liveCheck(updated.catalogInfo?.matchedFromCatalog && updated.roleConfig.model === model.model &&
         updated.roleConfig.sandbox === sandbox, "Case-insensitive model normalization or fixture sandbox mismatch");
     }
-    report("model/list discovered " + catalog.length + " models; case-insensitive set_role verified for Dev and Review");
+    report("model/list discovered " + catalog.length + " models; case-insensitive set_role verified for Dev and Review; Dev sandbox=" + devSandbox +
+      (devSandbox === "danger-full-access" ? " (workspace-write coverage omitted)" : ""));
 
     step = "Dev turns and result";
     const tag = "ALPHA-909";
@@ -1003,6 +1045,8 @@ async function runSuite3LiveE2E(codexBin, expectedVersion) {
       "Use no tools and edit nothing. Remember the public fixture label " + tag + ". Reply exactly DEV_1_OK.")));
     const devStart = journal().find((item) => item.direction === "response" && item.method === "thread/start" && item.threadId === dev1.threadId);
     liveCheck(["idle", "notLoaded"].includes(devStart?.status), "Dev thread/start did not report an explicitly startable status");
+    liveCheck(devStart?.sandbox === (devSandbox === "workspace-write" ? "workspaceWrite" : "dangerFullAccess"),
+      "Dev thread/start returned an unexpected sandbox mode");
     report("Dev thread/start status=" + devStart.status);
     liveCheck(dev1.finalMessage.includes("DEV_1_OK"), "Dev 1 did not return the fixture label");
     const dev2 = completed(await awaitTerminal(await submit("dev-2",
@@ -1179,12 +1223,12 @@ if (sameLivePath(process.argv[1], fileURLToPath(import.meta.url))) {
 
 async function main() {
   const { values, positionals } = parseArgs({
-    options: { "codex-bin": { type: "string" }, "expected-version": { type: "string" } },
+    options: { "codex-bin": { type: "string" }, "expected-version": { type: "string" }, "dev-sandbox": { type: "string" } },
     allowPositionals: true,
   });
   const [mode = "unit"] = positionals;
   if (positionals.length > 1 || !["unit", "live"].includes(mode) || (mode === "unit" && Object.keys(values).length)) {
-    throw new Error("Usage: node scripts/test-e2e.mjs unit | live [--codex-bin /absolute/path/to/codex] [--expected-version X.Y.Z]");
+    throw new Error("Usage: node scripts/test-e2e.mjs unit | live [--codex-bin /absolute/path/to/codex] [--expected-version X.Y.Z] [--dev-sandbox workspace-write|danger-full-access]");
   }
   if (mode === "unit") {
     await runSuite1Hooks();
@@ -1194,7 +1238,8 @@ async function main() {
     await runStorageRecoveryTests();
   } else {
     try {
-      await runSuite3LiveE2E(path.resolve(values["codex-bin"] || "/usr/local/bin/codex"), values["expected-version"]);
+    await runSuite3LiveE2E(path.resolve(values["codex-bin"] || "/usr/local/bin/codex"), values["expected-version"],
+      validateDevSandbox(values["dev-sandbox"]));
     } catch (error) {
       console.error("SUITE 3 FAIL — " + (error instanceof LiveSmokeError ? error.message : "Unexpected cleanup failure"));
       process.exitCode = 1;

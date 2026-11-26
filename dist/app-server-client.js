@@ -42,6 +42,36 @@ function isStartableStatus(type) {
 const sandboxModes = {
     readOnly: "read-only", workspaceWrite: "workspace-write", dangerFullAccess: "danger-full-access",
 };
+const sandboxProtocolModes = [...Object.keys(sandboxModes), "externalSandbox"];
+const approvalPolicies = ["untrusted", "on-request", "never"];
+const reasoningEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+function safeMismatchEnum(value, allowed) {
+    if (value === undefined || value === null || value === "")
+        return "missing";
+    return typeof value === "string" && value === value.trim() && allowed.includes(value) ? value : "other";
+}
+function safeMismatchModel(value, expected = false) {
+    if (value === undefined || value === null || value === "")
+        return "missing";
+    return expected ? "configured" : "other";
+}
+function threadSettingsMismatchDetails(response, role) {
+    const details = [];
+    if (response.model !== role.model) {
+        details.push(`model expected=${safeMismatchModel(role.model, true)} actual=${safeMismatchModel(response.model)}`);
+    }
+    const actualSandbox = safeMismatchEnum(response.sandbox?.type, sandboxProtocolModes);
+    if (ownValue(sandboxModes, response.sandbox?.type) !== role.sandbox) {
+        details.push(`sandbox expected=${safeMismatchEnum(role.sandbox, ["read-only", "workspace-write", "danger-full-access"])} actual=${actualSandbox}`);
+    }
+    if (response.approvalPolicy !== role.approvalPolicy) {
+        details.push(`approvalPolicy expected=${safeMismatchEnum(role.approvalPolicy, approvalPolicies)} actual=${safeMismatchEnum(response.approvalPolicy, approvalPolicies)}`);
+    }
+    if (role.reasoningEffort != null && response.reasoningEffort !== role.reasoningEffort) {
+        details.push(`reasoningEffort expected=${safeMismatchEnum(role.reasoningEffort, reasoningEfforts)} actual=${safeMismatchEnum(response.reasoningEffort, reasoningEfforts)}`);
+    }
+    return details;
+}
 function checkThread(response, threadId, cwd, role) {
     if (!response?.thread || !threadId || !sameThreadId(response.thread.id, threadId)) {
         throw new OrchestratorError("PROTOCOL_ERROR", "App Server returned a different thread ID");
@@ -49,10 +79,9 @@ function checkThread(response, threadId, cwd, role) {
     if ([response.cwd, response.thread.cwd].some((path) => typeof path !== "string" || !samePath(canonicalWorkspace(path), cwd))) {
         throw new OrchestratorError("WORKSPACE_MISMATCH", "App Server returned a different working directory");
     }
-    if (response.model !== role.model || ownValue(sandboxModes, response.sandbox?.type) !== role.sandbox ||
-        response.approvalPolicy !== role.approvalPolicy ||
-        (role.reasoningEffort != null && response.reasoningEffort !== role.reasoningEffort)) {
-        throw new OrchestratorError("PROTOCOL_ERROR", "App Server thread settings differ from the role binding");
+    const mismatches = threadSettingsMismatchDetails(response, role);
+    if (mismatches.length > 0) {
+        throw new OrchestratorError("PROTOCOL_ERROR", "App Server thread settings differ from the role binding (" + mismatches.join(", ") + ")");
     }
 }
 function forkFailure(createdThreadId, cause) {
@@ -969,7 +998,7 @@ export class CodexAppServerClient {
             checkThread(response, id, job.canonicalCwd, config);
         }
         catch (error) {
-            throw this.dispatchUnknown(job.jobId, error.message);
+            throw this.dispatchUnknown(job.jobId, `${error.message}; thread/start acknowledged, turn/start unsent`);
         }
         slot.cwd = job.canonicalCwd;
         attempt.slot = slot;

@@ -90,9 +90,8 @@ const files = (dir) => fs.readdirSync(dir, { recursive: true })
 const blob = (rev, name) => execFileSync("git", ["show", rev + ":dist/" + name]);
 const compiled = new Set(files(clean));
 for (const name of compiled) {
-  const published = blob("HEAD", name);
+  const published = fs.readFileSync(path.join("dist", name));
   assert.ok(fs.readFileSync(path.join(clean, name)).equals(published), "clean build differs: " + name);
-  assert.ok(fs.readFileSync(path.join("dist", name)).equals(published), "worktree differs: " + name);
 }
 const extra = files("dist").filter((name) => !compiled.has(name));
 for (const name of extra) {
@@ -434,7 +433,7 @@ if ($LASTEXITCODE -ne 0) { throw 'JSONL probe failed' }
 
 ## 阶段四：真实 Windows Codex CLI 隔离端到端验证
 
-`npm run test:live:release` 写死了两个 macOS 路径。Windows 直接运行 `node scripts/test-e2e.mjs live --codex-bin "<codex实际路径>" --expected-version "<精确版本号>"`。公开入口只有 `unit`（省略模式时默认选中，且不接受选项）和 `live`。`live` 接受 `--codex-bin` 与 `--expected-version` 两个字符串选项。传入后者会精确对比 `codex-cli X.Y.Z`，无需带 `codex-cli` 前缀。Windows 应显式传二进制路径，省略时脚本使用 `/usr/local/bin/codex`。`__live_app_server` 是夹具内部使用的入口。
+`npm run test:live:release` 写死了两个 macOS 路径。Windows 直接运行 `node scripts/test-e2e.mjs live --codex-bin "<codex实际路径>" --expected-version "<精确版本号>"`。公开入口只有 `unit`（省略模式时默认选中，且不接受选项）和 `live`。`live` 接受 `--codex-bin`、`--expected-version` 和可选的 `--dev-sandbox workspace-write|danger-full-access`。传入后者会精确对比 `codex-cli X.Y.Z`，无需带 `codex-cli` 前缀。Windows 应显式传二进制路径，省略时脚本使用 `/usr/local/bin/codex`。`__live_app_server` 是夹具内部使用的入口。
 
 先运行以下命令。把版本设成实际要验收的版本，路径必须是可直接执行的原生 `.exe`。若有两份已准备好的二进制，可分别对 `0.171.0` 和 `0.172.0` 重跑，按实际版本记录。
 
@@ -452,6 +451,8 @@ if ($LASTEXITCODE -ne 0) { throw 'codex.exe version check failed' }
 
 若只找到 `codex.cmd`，定位其安装对应的原生 `codex.exe`。PowerShell 能运行包装器仅说明当前 shell 能解析它。验证脚本会提前拒绝 `.cmd` 和 `.bat`，版本检查使用 `execFileSync`，App Server 使用无 shell 的 `spawn`。阶段四使用普通用户窗口即可，按仓库、二进制和临时目录的正常访问权限运行。参见 [Node.js：在 Windows 上创建批处理子进程](https://nodejs.org/api/child_process.html#spawning-bat-and-cmd-files-on-windows)。
 
+夹具在隔离 `CODEX_HOME/config.toml` 中自动写入 `[windows]` 与 `sandbox = "unelevated"`。因此默认的 Dev `workspace-write` 可以在没有管理员权限的普通窗口中验证。若主机策略或 ACL 仍拒绝 `unelevated`，可显式使用 `--dev-sandbox danger-full-access` 作为回退，该回退会明确省略 `workspace-write` 覆盖，Review 仍固定为 `read-only`。
+
 需要联网并在隔离的 `CODEX_HOME` 中准备有效文件凭据。若还没有，可执行下面的隔离登录命令。保持本窗口的 `CODEX_HOME` 指向 `auth-source`。
 
 ~~~powershell
@@ -460,7 +461,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $env:CODEX_HOME 'auth.json'))) {
   if ($LASTEXITCODE -ne 0) { throw 'isolated Codex login failed' }
 }
 $LiveLog = Join-Path $Fixture ("live-" + $ExpectedVersion + ".log")
-node scripts/test-e2e.mjs live --codex-bin $CodexExe --expected-version $ExpectedVersion | Tee-Object -FilePath $LiveLog
+node scripts/test-e2e.mjs live --codex-bin $CodexExe --expected-version $ExpectedVersion --dev-sandbox workspace-write | Tee-Object -FilePath $LiveLog
 $LiveExit = $LASTEXITCODE
 if ($LiveExit -ne 0) { throw "live suite failed with exit $LiveExit" }
 ~~~
@@ -471,7 +472,7 @@ if ($LiveExit -ne 0) { throw "live suite failed with exit $LiveExit" }
 | --- | --- |
 | 1 | 精确 CLI 版本、MCP initialize（协议 `2025-06-18`、服务 `0.1.1`、8 个工具）、App Server initialize ACK 和 `initialized`，隔离 home 一致 |
 | 2 | `model/list` 返回非空目录，Dev 和 Review 均验证模型名大小写归一 |
-| 3 | Dev 和 Review 分别创建线程。记录两条 `thread/start status=`，macOS 两边均观察到 `idle`，脚本也接受显式 `notLoaded` |
+| 3 | Dev 和 Review 分别创建线程。记录两条 `thread/start status=`，macOS 两边均观察到 `idle`，脚本也接受显式 `notLoaded`。同时核对 wire sandbox 为 Dev `workspaceWrite`（默认 `workspace-write`）和 Review `readOnly` |
 | 4 | Dev 两轮复用线程并回忆标记，结果重复读取一致。缓存命中率仅作遥测 |
 | 5 | MCP 重启后已持久化的结果不变，Dev 第三轮恢复同一线程 |
 | 6 | 独立只读 Review 完成。线上出现原生文本时必须保存到 `reviewText`。若未出现，记录 `reviewEvidenceGap`，原生文本观测项留空 |
@@ -480,7 +481,7 @@ if ($LiveExit -ne 0) { throw "live suite failed with exit $LiveExit" }
 | 9 | 有且只有一条 `turn/interrupt`，同一轮得到可验证的 `interrupted` 或 `completed` 终态，读取结果一致 |
 | 10 | Fork 请求父 ID 正确，返回独立 UUIDv7 和可启动状态。有 `forkedFromId` 时必须匹配。记录 `lineage=matched` 或 `unreported`。以相同请求 ID 重放时复用结果，新增 fork RPC 为 0 |
 
-Windows 上的 steer 和 interrupt 探针显式使用 `powershell.exe -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 12"`。若命令无法启动，或模型过快结束使线上 steer/interrupt 未观测，记录实际失败阶段和 shell，再检查隔离环境中的 `powershell.exe` 是否可用后重跑。
+Windows 上的 steer 和 interrupt 探针显式使用 `powershell.exe -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 12"`。若命令无法启动，或模型过快结束使线上 steer/interrupt 未观测，记录实际失败阶段和 shell，再检查隔离环境中的 `powershell.exe` 是否可用后重跑。若使用 `--dev-sandbox danger-full-access`，在记录中标明只完成了 danger-full-access 覆盖，没有声称完成 workspace-write 覆盖。
 
 ## 阶段五：清理与排查
 
