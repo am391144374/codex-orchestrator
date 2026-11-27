@@ -741,6 +741,73 @@ const tests = {
       assert.equal(conv.cwd, realpathSync(f.workspace));
       assert.deepEqual(Object.keys(conv.roles), ["dev"]);
     }],
+    ["same-conversation-single-active-turn", async (f) => {
+      const c = f.start("conv-single", { faults: { "turn/start": ["hold", "normal"], "review/start": ["hold", "normal"] } });
+      const activeDev = await turn(c, f, "DEV_ACTIVE", { request_id: "single-dev-1" });
+      assert.equal(activeDev.status, "running");
+      const retryActive = await tool(c, "codex_turn", turnArgs(f, "DEV_ACTIVE", { request_id: "single-dev-1" }));
+      assert.equal(retryActive.isError, false);
+      assert.equal(jobId(retryActive.body), jobId(activeDev));
+      const blockedReview = await tool(c, "codex_review", {
+        conversation_id: identity, cwd: f.workspace, target_type: "uncommittedChanges",
+        request_id: "blocked-review", timeout_sec: 1,
+      });
+      expectError(blockedReview, ["CONVERSATION_BUSY"]);
+      assert.equal(blockedReview.body.job_id, jobId(activeDev));
+      assert.equal(blockedReview.body.requires_reconcile, false);
+      assert.equal(c.method("review/start").length, 0);
+      assert.equal(c.method("thread/start").length, 1);
+      await finish(c, activeDev);
+      assert.equal((await session(c, "wait", { job_id: jobId(activeDev) })).status, "completed");
+
+      const activeReview = await tool(c, "codex_review", {
+        conversation_id: identity, cwd: f.workspace, target_type: "uncommittedChanges",
+        request_id: "active-review-1", timeout_sec: 1,
+      });
+      assert.equal(activeReview.isError, false);
+      assert.equal(activeReview.body.status, "running");
+      const blockedDev = await tool(c, "codex_turn", turnArgs(f, "BLOCKED_BY_REVIEW", { request_id: "blocked-dev" }));
+      expectError(blockedDev, ["CONVERSATION_BUSY"]);
+      assert.equal(blockedDev.body.job_id, jobId(activeReview.body));
+      assert.equal(blockedDev.body.requires_reconcile, false);
+      assert.equal(c.method("turn/start").length, 1);
+      await finish(c, activeReview.body);
+      assert.equal((await session(c, "wait", { job_id: jobId(activeReview.body) })).status, "completed");
+      const nextDev = await turn(c, f, "DEV_AFTER_REVIEW", { request_id: "dev-after-review" });
+      assert.equal(nextDev.status, "completed");
+    }],
+    ["same-conversation-cross-process-dev-blocks-review", async (f) => {
+      const a = f.start("conv-owner", { faults: { "thread/start": "barrier" } });
+      const b = f.start("conv-peer");
+      const devPending = turn(a, f, "CROSS_DEV", { request_id: "cross-dev" });
+      void devPending.catch(() => {});
+      await a.barrier("thread/start#1");
+      const crossReview = await tool(b, "codex_review", {
+        conversation_id: identity, cwd: f.workspace, target_type: "uncommittedChanges",
+        request_id: "cross-review", timeout_sec: 1,
+      });
+      expectError(crossReview, ["CONVERSATION_BUSY"]);
+      assert.ok(crossReview.body.job_id);
+      assert.equal(b.trace().length, 0);
+      await a.release("thread/start#1");
+      const devDone = await devPending;
+      assert.equal(devDone.status, "completed");
+      assert.equal(crossReview.body.job_id, jobId(devDone));
+    }],
+    ["same-conversation-unknown-blocks-other-role", async (f) => {
+      const c = f.start("conv-unknown", { faults: { "turn/start": "drop" } }, { CODEX_ORCHESTRATOR_RPC_TIMEOUT_MS: "200" });
+      const unknown = await tool(c, "codex_turn", turnArgs(f, "DROP_DEV", { request_id: "unknown-dev" }));
+      expectError(unknown, ["DISPATCH_UNKNOWN"]);
+      assert.equal(unknown.body.requires_reconcile, true);
+      const blockedReview = await tool(c, "codex_review", {
+        conversation_id: identity, cwd: f.workspace, target_type: "uncommittedChanges",
+        request_id: "review-while-unknown", timeout_sec: 1,
+      });
+      expectError(blockedReview, ["CONVERSATION_BUSY"]);
+      assert.equal(blockedReview.body.requires_reconcile, true);
+      assert.equal(blockedReview.body.job_id, unknown.body.job_id);
+      assert.equal(c.method("review/start").length, 0);
+    }],
     ...[false, true].map((subdirectoryFirst) => [subdirectoryFirst ? "cross-process-subdirectory-vs-root" : "cross-process-root-vs-subdirectory", async (f) => {
       const child = path.join(f.workspace, "sub");
       mkdirSync(child);

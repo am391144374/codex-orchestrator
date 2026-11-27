@@ -409,6 +409,62 @@ const tests = [
     assert.doesNotMatch(JSON.stringify(job), /gpt-sk_live_secret-token|sk_live/);
     assert.doesNotMatch(JSON.stringify(f.state()), /gpt-sk_live_secret-token|sk_live/);
   }],
+  ["conversation guardrail blocks cross-role wire dispatch and propagates unknown reconcile", async (f) => {
+    const peer = fixturePeer(f);
+    const { transport, wire } = wireTransport();
+    const reached = gate();
+    let dispatched;
+    peer.transport = transport;
+    peer.startup = Promise.resolve(transport);
+    f.plan.onThreadStart = (reply) => ({ ...reply, sandbox: { type: "readOnly" } });
+    transport.request = async (method, params, options) => {
+      if (method === "thread/start") {
+        return {
+          cwd: params.cwd ?? f.workspace, model: params.model ?? "gpt-6.2-astra",
+          approvalPolicy: params.approvalPolicy ?? "never", sandbox: { type: "readOnly" },
+          reasoningEffort: "xhigh", runtimeWorkspaceRoots: [],
+          thread: { id: "review-thread-1", cwd: params.cwd ?? f.workspace, status: { type: "idle" } },
+        };
+      }
+      if (method === "review/start") {
+        transport.blocked = true;
+        dispatched = AppServerTransport.prototype.request.call(transport, method, params, options);
+        reached.open();
+        return dispatched;
+      }
+      assert.fail("Unexpected request " + method);
+    };
+    const pending = peer.runReview({
+      conversationId, cwd: f.workspace, targetType: "uncommittedChanges", requestId: "review-guarded", timeoutSec: 1,
+    });
+    void pending.catch(() => {});
+    try {
+      await Promise.race([reached.promise, pending]);
+      await f.client.store.mutate((state) => {
+        (state.jobs ??= { version: 1, entries: {} }).entries["unknown-dev-blocker"] = {
+          jobId: "unknown-dev-blocker", conversationId, role: "dev", canonicalCwd: f.workspace,
+          writeCapable: true, kind: "turn", owner: f.client.store.owner, payloadHash: "a".repeat(64),
+          createdAt: new Date().toISOString(), phase: "unknown",
+        };
+      });
+      transport.blocked = false;
+      transport.flush();
+      await until(() => !transport.acquiringWrite, "queued review passed the final conversation check");
+      if (wire.length) transport.receive(Buffer.from(JSON.stringify({ id: wire[0].id, result: { reviewThreadId: "review-thread-1", turn: terminal() } }) + "\n"));
+      await rejected(pending, "CONVERSATION_BUSY", (error) => !error.requires_reconcile && error.message.includes("unknown-dev-blocker"));
+      assert.equal(wire.length, 0);
+      const stored = f.state().jobs.entries[Object.keys(f.state().jobs.entries).find((id) => id !== "unknown-dev-blocker")];
+      assert.equal(stored.phase, "rejected");
+      assert.equal(stored.failure.code, "CONVERSATION_BUSY");
+      assert.equal(stored.failure.requires_reconcile, false);
+      await rejected(peerClient().runReview({
+        conversationId, cwd: f.workspace, targetType: "uncommittedChanges", requestId: "review-while-unknown", timeoutSec: 1,
+      }), "CONVERSATION_BUSY", (error) => error.requires_reconcile === true && error.job_id === "unknown-dev-blocker");
+    } finally {
+      if (transport.queue.length) transport.expire(transport.queue[0]);
+      await Promise.allSettled([pending]);
+    }
+  }],
   ...["active", "systemError", undefined].map((status) => ["fresh start with " + (status ?? "missing status") + " holds scope without publishing", async (f) => {
     const extra = siblingWorkspace(f, "reported-root");
     f.plan.onThreadStart = (reply) => ({ ...reply, runtimeWorkspaceRoots: [extra],

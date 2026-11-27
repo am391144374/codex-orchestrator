@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   appendFileSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
   rmSync, statSync, symlinkSync, writeFileSync,
@@ -720,6 +720,17 @@ function validateDevSandbox(value = "workspace-write") {
   return value;
 }
 
+function validateLiveOptIn(allowLive = false, env = process.env) {
+  const ci = /^(?:1|true)$/i.test(String(env.CI ?? "").trim());
+  const envOptIn = String(env.CODEX_ORCHESTRATOR_ALLOW_LIVE ?? "").trim() === "1";
+  if (ci && !envOptIn) {
+    throw new LiveSmokeError("Refusing to run live E2E inside CI; run offline npm test for automated regression, or set CODEX_ORCHESTRATOR_ALLOW_LIVE=1 for an intentional manual check");
+  }
+  if (!allowLive && !envOptIn) {
+    throw new LiveSmokeError("Live E2E sends real upstream Codex requests and is low-frequency manual-only. Run offline npm test for daily regression, or pass --allow-live (or CODEX_ORCHESTRATOR_ALLOW_LIVE=1) for an intentional manual run");
+  }
+}
+
 function liveAuthSource() {
   return path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), ".codex"));
 }
@@ -754,6 +765,21 @@ function testLiveFixtureHelpers() {
   assert.equal(validateDevSandbox(), "workspace-write");
   assert.equal(validateDevSandbox("danger-full-access"), "danger-full-access");
   assert.throws(() => validateDevSandbox("read-only"), /Invalid --dev-sandbox/);
+  assert.throws(() => validateLiveOptIn(false, {}), /manual-only.*npm test.*--allow-live.*CODEX_ORCHESTRATOR_ALLOW_LIVE=1/);
+  assert.doesNotThrow(() => validateLiveOptIn(true, {}));
+  assert.doesNotThrow(() => validateLiveOptIn(false, { CODEX_ORCHESTRATOR_ALLOW_LIVE: "1" }));
+  assert.throws(() => validateLiveOptIn(true, { CI: "true" }), /CI.*npm test/);
+  assert.throws(() => validateLiveOptIn(true, { CI: "1" }), /CI.*npm test/);
+  assert.doesNotThrow(() => validateLiveOptIn(false, { CI: "true", CODEX_ORCHESTRATOR_ALLOW_LIVE: "1" }));
+  const gateEnv = { ...process.env };
+  delete gateEnv.CODEX_ORCHESTRATOR_ALLOW_LIVE;
+  delete gateEnv.CI;
+  const blockedLive = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "live", "--codex-bin", "/nonexistent/codex"], {
+    env: gateEnv, encoding: "utf8",
+  });
+  assert.notEqual(blockedLive.status, 0);
+  assert.match(blockedLive.stderr, /SUITE 3 FAIL/);
+  assert.match(blockedLive.stderr, /--allow-live/);
   assert.equal(sanitizedRoleMismatch(
     "App Server thread settings differ from the role binding (sandbox expected=workspace-write actual=readOnly, approvalPolicy expected=never actual=other)"),
   "sandbox expected=workspace-write actual=readOnly, approvalPolicy expected=never actual=other");
@@ -1223,12 +1249,12 @@ if (sameLivePath(process.argv[1], fileURLToPath(import.meta.url))) {
 
 async function main() {
   const { values, positionals } = parseArgs({
-    options: { "codex-bin": { type: "string" }, "expected-version": { type: "string" }, "dev-sandbox": { type: "string" } },
+    options: { "codex-bin": { type: "string" }, "expected-version": { type: "string" }, "dev-sandbox": { type: "string" }, "allow-live": { type: "boolean" } },
     allowPositionals: true,
   });
   const [mode = "unit"] = positionals;
   if (positionals.length > 1 || !["unit", "live"].includes(mode) || (mode === "unit" && Object.keys(values).length)) {
-    throw new Error("Usage: node scripts/test-e2e.mjs unit | live [--codex-bin /absolute/path/to/codex] [--expected-version X.Y.Z] [--dev-sandbox workspace-write|danger-full-access]");
+    throw new Error("Usage: node scripts/test-e2e.mjs unit | live [--allow-live] [--codex-bin /absolute/path/to/codex] [--expected-version X.Y.Z] [--dev-sandbox workspace-write|danger-full-access]");
   }
   if (mode === "unit") {
     await runSuite1Hooks();
@@ -1238,8 +1264,9 @@ async function main() {
     await runStorageRecoveryTests();
   } else {
     try {
-    await runSuite3LiveE2E(path.resolve(values["codex-bin"] || "/usr/local/bin/codex"), values["expected-version"],
-      validateDevSandbox(values["dev-sandbox"]));
+      validateLiveOptIn(Boolean(values["allow-live"]));
+      await runSuite3LiveE2E(path.resolve(values["codex-bin"] || "/usr/local/bin/codex"), values["expected-version"],
+        validateDevSandbox(values["dev-sandbox"]));
     } catch (error) {
       console.error("SUITE 3 FAIL — " + (error instanceof LiveSmokeError ? error.message : "Unexpected cleanup failure"));
       process.exitCode = 1;

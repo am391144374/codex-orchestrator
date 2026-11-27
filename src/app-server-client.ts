@@ -171,7 +171,7 @@ const approvalDecisions = ["accept", "acceptForSession", "decline", "cancel"];
 const threadUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const threadUuidV7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const preExecutionRpcErrors = new Set([-32700, -32600, -32601, -32602]);
-const bindingConflicts = new Set(["THREAD_ALREADY_BOUND", "THREAD_BUSY", "WORKSPACE_BUSY", "WORKSPACE_MISMATCH"]);
+const bindingConflicts = new Set(["THREAD_ALREADY_BOUND", "THREAD_BUSY", "CONVERSATION_BUSY", "WORKSPACE_BUSY", "WORKSPACE_MISMATCH"]);
 
 function requestKey(generation: number, threadId: string, id: RpcId): string {
   return JSON.stringify([generation, threadIdentity(threadId), id]);
@@ -946,6 +946,8 @@ export class CodexAppServerClient {
         (entry.conversationId === input.conversationId && entry.role === input.role) ||
         (slot && entry.threadId && sameThreadId(entry.threadId, slot.threadId)));
       if (threadOwner) throw busy(threadOwner);
+      const conversationOwner = active.find((entry) => entry.conversationId === input.conversationId);
+      if (conversationOwner) throw busy(conversationOwner, "CONVERSATION_BUSY");
       if (writableCwds) this.assertWritableWorkspaceIdle(state, writableCwds);
       conv.cwd ||= cwd;
       const record: StoredJob = {
@@ -1690,6 +1692,11 @@ export class CodexAppServerClient {
 
   private assertJobBindingAvailable(state: OrchestratorState, job: StoredJob, threadId?: string): void {
     this.assertNoBindingChange(state, job.conversationId, job.role, threadId ? [threadId] : []);
+    const conversationOwner = Object.values(jobs(state)).find((entry) =>
+      entry.jobId !== job.jobId && reserved(entry) && entry.conversationId === job.conversationId);
+    if (conversationOwner) {
+      throw busy(conversationOwner, conversationOwner.role === job.role ? "THREAD_BUSY" : "CONVERSATION_BUSY");
+    }
     if (job.writeCapable) this.assertWritableWorkspaceIdle(state, mergeWorkspaces([job.canonicalCwd], job.writableCwds), job.jobId);
   }
 

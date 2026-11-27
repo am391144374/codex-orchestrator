@@ -433,7 +433,9 @@ if ($LASTEXITCODE -ne 0) { throw 'JSONL probe failed' }
 
 ## 阶段四：真实 Windows Codex CLI 隔离端到端验证
 
-`npm run test:live:release` 写死了两个 macOS 路径。Windows 直接运行 `node scripts/test-e2e.mjs live --codex-bin "<codex实际路径>" --expected-version "<精确版本号>"`。公开入口只有 `unit`（省略模式时默认选中，且不接受选项）和 `live`。`live` 接受 `--codex-bin`、`--expected-version` 和可选的 `--dev-sandbox workspace-write|danger-full-access`。传入后者会精确对比 `codex-cli X.Y.Z`，无需带 `codex-cli` 前缀。Windows 应显式传二进制路径，省略时脚本使用 `/usr/local/bin/codex`。`__live_app_server` 是夹具内部使用的入口。
+日常回归只跑完全离线的 `npm test`（Mock App Server，零上游请求）。阶段四实测会触发真实上游 Codex 请求，属于低频手动验收，默认受护栏拦截，必须显式传入 `--allow-live`（或设置 `CODEX_ORCHESTRATOR_ALLOW_LIVE=1`）才能运行。
+
+`npm run test:live:release` 写死了两个 macOS 路径（且需 `CODEX_ORCHESTRATOR_ALLOW_LIVE=1` 才能触发）。Windows 直接运行 `node scripts/test-e2e.mjs live --allow-live --codex-bin "<codex实际路径>" --expected-version "<精确版本号>"`。公开入口只有 `unit`（省略模式时默认选中，且不接受选项）和 `live`。`live` 接受 `--allow-live`、`--codex-bin`、`--expected-version` 和可选的 `--dev-sandbox workspace-write|danger-full-access`。传入后者会精确对比 `codex-cli X.Y.Z`，无需带 `codex-cli` 前缀。Windows 应显式传二进制路径，省略时脚本使用 `/usr/local/bin/codex`。`__live_app_server` 是夹具内部使用的入口。
 
 先运行以下命令。把版本设成实际要验收的版本，路径必须是可直接执行的原生 `.exe`。若有两份已准备好的二进制，可分别对 `0.171.0` 和 `0.172.0` 重跑，按实际版本记录。
 
@@ -461,7 +463,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $env:CODEX_HOME 'auth.json'))) {
   if ($LASTEXITCODE -ne 0) { throw 'isolated Codex login failed' }
 }
 $LiveLog = Join-Path $Fixture ("live-" + $ExpectedVersion + ".log")
-node scripts/test-e2e.mjs live --codex-bin $CodexExe --expected-version $ExpectedVersion --dev-sandbox workspace-write | Tee-Object -FilePath $LiveLog
+node scripts/test-e2e.mjs live --allow-live --codex-bin $CodexExe --expected-version $ExpectedVersion --dev-sandbox workspace-write | Tee-Object -FilePath $LiveLog
 $LiveExit = $LASTEXITCODE
 if ($LiveExit -ne 0) { throw "live suite failed with exit $LiveExit" }
 ~~~
