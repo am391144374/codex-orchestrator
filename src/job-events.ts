@@ -9,6 +9,11 @@ import type { TurnExecutionResult } from "./app-server-client.js";
 
 export type JobEventState = "running" | "cancelling" | "awaiting_interaction" | "terminal" | "error";
 
+export const COMPACT_MESSAGE_CHARS = 3_000;
+export const COMPACT_MAX_FILES = 20;
+export const COMPACT_MAX_COMMANDS = 5;
+export const COMPACT_COMMAND_CHARS = 240;
+
 export interface JobEventError {
   code: string;
   message: string;
@@ -110,7 +115,7 @@ export function pruneOldJobEvents(maxAgeMs = 24 * 60 * 60 * 1000, dir = resolveE
     assertSafeEventDir(dir);
     const cutoff = Date.now() - maxAgeMs;
     for (const name of readdirSync(dir)) {
-      if (!name.endsWith(".json") && !name.includes(".tmp.")) continue;
+      if (!name.endsWith(".json") && !name.endsWith(".output.md") && !name.includes(".tmp.")) continue;
       const target = path.join(dir, name);
       try {
         const stat = lstatSync(target);
@@ -120,6 +125,95 @@ export function pruneOldJobEvents(maxAgeMs = 24 * 60 * 60 * 1000, dir = resolveE
   } catch {
     // Best-effort cleanup; ignore missing or inaccessible event dirs.
   }
+}
+
+export function outputFilePath(jobId: string, dir = resolveEventDir()): string {
+  if (!/^[\w.-]+$/.test(jobId)) {
+    throw new Error("Invalid jobId for output file: " + jobId);
+  }
+  return path.join(dir, `${jobId}.output.md`);
+}
+
+export function writeFullOutputFile(jobId: string, content: string, dir = resolveEventDir()): string {
+  ensureEventDir(dir);
+  const file = outputFilePath(jobId, dir);
+  const tmp = `${file}.tmp.${randomUUID()}`;
+  let created = false;
+  let renamed = false;
+  try {
+    const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+    created = true;
+    try {
+      writeFileSync(fd, content, "utf8");
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, file);
+    renamed = true;
+    return file;
+  } finally {
+    if (created && !renamed) {
+      try { unlinkSync(tmp); } catch { /* ignore cleanup error */ }
+    }
+  }
+}
+
+export function compactTurnResult(
+  result: TurnExecutionResult,
+  options: { dir?: string; writeOutputFile?: boolean } = {},
+): TurnExecutionResult {
+  const longFinal = result.finalMessage.length > COMPACT_MESSAGE_CHARS;
+  const longReview = typeof result.reviewText === "string" && result.reviewText.length > COMPACT_MESSAGE_CHARS;
+  const manyFiles = result.fileChanges.length > COMPACT_MAX_FILES;
+  const manyCommands = result.commandsRun.length > COMPACT_MAX_COMMANDS;
+  const longCommand = result.commandsRun.some((cmd) => cmd.command.length > COMPACT_COMMAND_CHARS);
+  if (!longFinal && !longReview && !manyFiles && !manyCommands && !longCommand) {
+    return result;
+  }
+
+  let fullOutputPath = result.fullOutputPath;
+  if ((longFinal || longReview) && options.writeOutputFile !== false) {
+    const fullText = longReview && result.reviewText ? result.reviewText : result.finalMessage;
+    try {
+      fullOutputPath = writeFullOutputFile(result.job_id, fullText, options.dir);
+    } catch {
+      // Best-effort reference file write; compaction still succeeds.
+    }
+  }
+
+  const truncateText = (text: string) =>
+    text.slice(0, COMPACT_MESSAGE_CHARS) +
+    `\n...[truncated: ${text.length} chars total; read fullOutputPath or call codex_result(full=true)]`;
+
+  let selectedCommands = result.commandsRun;
+  if (manyCommands) {
+    const keepIndices = new Set<number>();
+    for (let i = 0; i < result.commandsRun.length && keepIndices.size < COMPACT_MAX_COMMANDS; i++) {
+      const cmd = result.commandsRun[i];
+      if ((cmd.exitCode !== null && cmd.exitCode !== 0) || cmd.status !== "completed") keepIndices.add(i);
+    }
+    for (let i = result.commandsRun.length - 1; i >= 0 && keepIndices.size < COMPACT_MAX_COMMANDS; i--) {
+      keepIndices.add(i);
+    }
+    selectedCommands = result.commandsRun.filter((_, idx) => keepIndices.has(idx));
+  }
+  const compactedCommands = selectedCommands.map((cmd) =>
+    cmd.command.length > COMPACT_COMMAND_CHARS
+      ? { ...cmd, command: cmd.command.slice(0, COMPACT_COMMAND_CHARS) + "..." }
+      : cmd,
+  );
+
+  return {
+    ...result,
+    finalMessage: longFinal ? truncateText(result.finalMessage) : result.finalMessage,
+    ...(result.reviewText !== undefined && {
+      reviewText: longReview ? truncateText(result.reviewText) : result.reviewText,
+    }),
+    fileChanges: manyFiles ? result.fileChanges.slice(-COMPACT_MAX_FILES) : result.fileChanges,
+    commandsRun: compactedCommands,
+    outputTruncated: true,
+    ...(fullOutputPath ? { fullOutputPath } : {}),
+  };
 }
 
 export function shellQuoteArg(arg: string): string {

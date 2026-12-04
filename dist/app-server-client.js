@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { AppServerTransport, OrchestratorError, validProtocolId, validRpcId } from "./app-server-transport.js";
 import { canonicalWorkspace, clampTurnTimeoutSec, getOrCreateConversation, isHighRiskCommand, isProcessAlive, isRecord, loadConfig, ownValue, } from "./config.js";
 import { isPathWithinRoot, resolvePathWithMissingTail, samePath } from "./filesystem-path.js";
-import { buildWaitCommand, eventFilePath, publishJobEvent, resolveEventDir } from "./job-events.js";
+import { buildWaitCommand, compactTurnResult, eventFilePath, publishJobEvent, resolveEventDir } from "./job-events.js";
 import { JobStore, jobs, payloadHash, reserved, storageError, storedError } from "./job-store.js";
 const PRE_WAIT_MS = 45_000;
 const WAIT_JOB_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "wait-job.js");
@@ -593,7 +593,7 @@ export class CodexAppServerClient {
         }, Boolean).then(() => {
             tracker.storageFailure = undefined;
             this.trackers.delete(tracker.job.jobId);
-            this.emitJobEvent(tracker.job, "terminal", { result });
+            this.emitJobEvent(tracker.job, "terminal", { result: compactTurnResult(result) });
         }).catch((error) => {
             tracker.storageFailure = storageError(error, tracker.job.jobId);
         }).finally(() => {
@@ -829,7 +829,18 @@ export class CodexAppServerClient {
         return { data, nextCursor: null };
     }
     runTurn(input) {
-        return this.submit(input, "turn", input.prompt);
+        let prompt = input.prompt;
+        if (input.contextFiles !== undefined) {
+            if (!Array.isArray(input.contextFiles) || !input.contextFiles.every((file) => typeof file === "string" && file.trim().length > 0)) {
+                throw new OrchestratorError("INVALID_ARGUMENT", "context_files must be an array of non-empty strings");
+            }
+            const files = [...new Set(input.contextFiles.map((file) => file.trim()))];
+            if (files.length > 0) {
+                prompt = "[Reference files — read directly from disk instead of expecting inline copies]\n" +
+                    files.map((file) => "- " + file).join("\n") + "\n\n" + input.prompt;
+            }
+        }
+        return this.submit(input, "turn", prompt);
     }
     runReview(input) {
         let target;
@@ -1355,13 +1366,13 @@ export class CodexAppServerClient {
             throw storedError(job.failure);
         return job.result;
     }
-    async result(conversationId, id) {
+    async result(conversationId, id, full = false) {
         this.ownedJob(conversationId, id);
         await this.recoverJob(id);
         const job = this.ownedJob(conversationId, id);
         const result = this.durableResult(job);
         if (result)
-            return result;
+            return full ? result : compactTurnResult(result);
         if (!this.ownerMayBeRunning(job))
             throw this.dispatchUnknown(id, "Job owner exited before settlement");
         throw new OrchestratorError("RESULT_NOT_READY", "Job has no saved terminal result yet", true, false, id);
@@ -1430,7 +1441,7 @@ export class CodexAppServerClient {
                     throw new OrchestratorError("JOB_NOT_FOUND", "Job not found");
                 const result = this.durableResult(job);
                 if (result)
-                    return { ...result, effectiveTimeoutSec };
+                    return { ...compactTurnResult(result), effectiveTimeoutSec };
                 if (!tracker && !this.ownerMayBeRunning(job))
                     throw this.dispatchUnknown(id, "Job owner exited before settlement");
                 if (remaining <= 0) {

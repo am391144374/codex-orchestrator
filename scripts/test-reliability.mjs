@@ -476,6 +476,92 @@ const tests = {
       assert.equal(crashed.code, 1);
       assert.equal(crashed.body.code, "DISPATCH_UNKNOWN");
     }],
+    ["pass-by-reference-and-lean-return-payload", async (f) => {
+      const c = f.start("pass-by-ref", { faults: { "turn/start": "hold" } });
+      const dispatched = await turn(c, f, "IMPLEMENT_BY_REF", {
+        request_id: "ref-1",
+        context_files: ["/repo/spec.md", "/repo/app.ts"],
+        async: true,
+      });
+      assert.equal(dispatched.status, "running");
+      const wirePrompt = c.method("turn/start")[0]?.message?.params?.input?.[0]?.text ?? "";
+      assert.ok(wirePrompt.startsWith("[Reference files"));
+      assert.ok(wirePrompt.includes("- /repo/spec.md") && wirePrompt.includes("- /repo/app.ts"));
+      expectError(await tool(c, "codex_turn", turnArgs(f, "IMPLEMENT_BY_REF", {
+        request_id: "ref-1",
+        context_files: ["/repo/other.md"],
+      })), ["IDEMPOTENCY_CONFLICT"]);
+
+      const waiting = runWaitJob([
+        "--job", dispatched.job_id,
+        "--conversation", identity,
+        "--after-seq", String(dispatched.eventSeq),
+        "--event-dir", f.eventDir,
+      ]);
+      await delay(50);
+
+      const longText = "H".repeat(6000);
+      const items = [
+        {
+          type: "fileChange",
+          id: "fc-1",
+          status: "completed",
+          changes: Array.from({ length: 25 }, (_, i) => ({
+            path: `/repo/file-${i + 1}.ts`,
+            kind: { type: "update", move_path: null },
+            diff: "",
+          })),
+        },
+        ...Array.from({ length: 8 }, (_, i) => ({
+          type: "commandExecution",
+          id: `cmd-${i + 1}`,
+          pluginId: null,
+          scriptPath: null,
+          command: i === 1 ? "npm run check:fail" : i === 6 ? "x".repeat(500) : `echo step-${i + 1}`,
+          cwd: f.workspace,
+          processId: null,
+          source: "agent",
+          status: i === 1 ? "failed" : "completed",
+          commandActions: [],
+          aggregatedOutput: null,
+          exitCode: i === 1 ? 1 : 0,
+          durationMs: 10,
+        })),
+      ];
+      await finish(c, dispatched, { text: longText, items });
+
+      const woken = await waiting;
+      assert.equal(woken.code, 0, woken.stderr);
+      assert.equal(woken.body.status, "completed");
+      assert.equal(woken.body.outputTruncated, true);
+      assert.ok(woken.body.finalMessage.length < 3400);
+      assert.ok(woken.body.finalMessage.includes("[truncated: 6000 chars total"));
+      assert.equal(woken.body.fileChanges.length, 20);
+      assert.equal(woken.body.fileChangesTotal, 25);
+      assert.equal(woken.body.commandsRun.length, 5);
+      assert.equal(woken.body.commandsRunTotal, 8);
+      assert.ok(woken.body.commandsRun.some((cmd) => cmd.command === "npm run check:fail" && cmd.exitCode === 1));
+      const longCmd = woken.body.commandsRun.find((cmd) => cmd.command.startsWith("xxx"));
+      assert.ok(longCmd && longCmd.command.length <= 243 && longCmd.command.endsWith("..."));
+      assert.ok(woken.body.fullOutputPath && readText(woken.body.fullOutputPath) === longText);
+
+      const compactRead1 = await resultFor(c, dispatched.job_id);
+      const compactRead2 = await resultFor(c, dispatched.job_id);
+      assert.deepEqual(compactRead1, compactRead2);
+      assert.equal(compactRead1.outputTruncated, true);
+      assert.equal(compactRead1.fileChanges.length, 20);
+
+      const fullRead = await c.mcp.callTool("codex_result", {
+        conversation_id: identity,
+        job_id: dispatched.job_id,
+        full: true,
+      });
+      assert.equal(fullRead.outputTruncated, undefined);
+      assert.equal(fullRead.finalMessage, longText);
+      assert.equal(fullRead.fileChanges.length, 25);
+      assert.equal(fullRead.commandsRun.length, 8);
+      assert.equal(fullRead.commandsRun[6].command, "x".repeat(500));
+    }],
   ],
   F02: [
     ["queued-steer-rechecks-interaction-at-write", async (f) => {

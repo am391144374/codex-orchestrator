@@ -9,8 +9,14 @@ Use the current Antigravity conversation ID explicitly in every scoped tool call
 
 1. Enable delegation with `codex_session(conversation_id=..., action="enable", cwd=...)`. The workspace stays bound to this conversation.
 2. Ask Dev to analyze the task incrementally. Describe any write limits in the prompt and keep the approved role permissions. Summarize the plan for the user and obtain confirmation for non-trivial implementation.
-3. Submit approved implementation with `codex_turn(conversation_id=..., role="dev", request_id=..., prompt=...)`. Keep the Dev thread warm by sending concise follow-ups.
+3. Submit approved implementation with `codex_turn(conversation_id=..., role="dev", request_id=..., context_files=[...], prompt=...)`. Keep the Dev thread warm by sending concise follow-ups.
 4. Use `codex_review(conversation_id=..., request_id=..., target_type="uncommittedChanges")` for independent review. The Review thread has a separate role binding. Read `reviewText` and report any `reviewEvidenceGap` before treating the review as evidence.
+
+## Keep Coordinator Thin & Protect Prompt Cache
+
+- **Pass-by-reference (`context_files` & `fullOutputPath`)**: Pass relevant file paths in `context_files` instead of pasting large source files or logs into `prompt`, and ask Codex to return a concise structured summary (changed files, key decisions, verification results). If a response has `outputTruncated: true`, inspect `fullOutputPath` with ranged `read_file` or call `codex_result(..., full=true)` only when full text is needed.
+- **Background wakeup without 300s chatter**: When launching `waitCommand` via background `run_command` (`WaitMsBeforeAsync: 500`), **do not set a short `NotificationTimeoutSeconds`** (omit it or use a long fallback such as `1800`). If a reminder fires while `wait-job` is still running, wait for it instead of calling `codex_result`.
+- **Tiered relay for long tasks (>4–5 min)**: Prompt caches typically expire after ~3–5 minutes of inactivity. Either break large tasks into 1–3 min milestones on the same persistent Codex thread (keeping both sides warm), or delegate long Codex runs from heavy main sessions to a lightweight subagent (`invoke_subagent` with `Model: "flash"` or `"flash_lite"`, passing `conversation_id`, `cwd`, `request_id`, and `context_files`) so the main coordinator avoids full cold-start cache recomputation.
 
 ## Follow a job
 

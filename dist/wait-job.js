@@ -94,7 +94,7 @@ export function waitForJobEvent(options) {
         process.on("SIGTERM", onSigTerm);
         // Attach the kernel directory watcher before the initial read so rapid transitions cannot be missed.
         watcher = watch(eventDir, { persistent: true }, (_eventType, filename) => {
-            if (!filename || filename === targetName)
+            if (!filename || filename === targetName || filename.startsWith(targetName))
                 check();
         });
         watcher.on("error", (err) => {

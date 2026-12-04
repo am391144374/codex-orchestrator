@@ -42,6 +42,12 @@ const TOOLS = [
           type: "string",
           description: "Incremental instruction to append to the role's Codex thread.",
         },
+        context_files: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional file paths for Codex to read directly from disk (pass-by-reference) instead of pasting large file contents into prompt.",
+        },
         role: {
           type: "string",
           description: "Role slot name (e.g. 'dev', 'review', or custom role). Defaults to 'dev'.",
@@ -174,10 +180,19 @@ const TOOLS = [
   },
   {
     name: "codex_result",
-    description: "Read a saved terminal job result without consuming it.",
+    description:
+      "Read a saved terminal job result without consuming it. Returns a compact summary by default; pass full=true to read untruncated output.",
     inputSchema: {
       type: "object",
-      properties: { conversation_id: { type: "string" }, job_id: { type: "string" } },
+      properties: {
+        conversation_id: { type: "string" },
+        job_id: { type: "string" },
+        full: {
+          type: "boolean",
+          default: false,
+          description: "If true, return the full untruncated saved result instead of the compact summary view.",
+        },
+      },
       required: ["conversation_id", "job_id"],
     },
   },
@@ -289,8 +304,15 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
     const role = optionalString(args, "role")?.trim() ?? "dev";
     const cwd = optionalString(args, "cwd")?.trim();
     const timeoutSec = typeof args.timeout_sec === "number" ? args.timeout_sec : undefined;
+    let contextFiles: string[] | undefined;
+    if (args.context_files !== undefined) {
+      if (!Array.isArray(args.context_files) || !args.context_files.every((f) => typeof f === "string" && f.trim().length > 0)) {
+        throw new OrchestratorError("INVALID_ARGUMENT", "context_files must be an array of non-empty strings");
+      }
+      contextFiles = args.context_files;
+    }
     return client.runTurn({
-      conversationId: conversationId!, role, prompt, cwd, timeoutSec,
+      conversationId: conversationId!, role, prompt, contextFiles, cwd, timeoutSec,
       async: args.async === true, requestId: optionalString(args, "request_id"),
     });
   }
@@ -323,7 +345,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
   }
 
   if (name === "codex_result") {
-    return client.result(conversationId!, requiredString(args, "job_id"));
+    return client.result(conversationId!, requiredString(args, "job_id"), args.full === true);
   }
 
   if (name === "codex_steer") {

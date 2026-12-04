@@ -10,7 +10,7 @@ import {
   type RoleSlot, type SandboxMode, type TokenUsageSnapshot,
 } from "./config.js";
 import { isPathWithinRoot, resolvePathWithMissingTail, samePath } from "./filesystem-path.js";
-import { buildWaitCommand, eventFilePath, publishJobEvent, resolveEventDir, type JobEventState } from "./job-events.js";
+import { buildWaitCommand, compactTurnResult, eventFilePath, publishJobEvent, resolveEventDir, type JobEventState } from "./job-events.js";
 import { JobStore, jobs, payloadHash, reserved, storageError, storedError, type BindingChange, type BindingOutcome, type BindingReconciliation, type BindingResolution, type SteerRequest, type StoredJob } from "./job-store.js";
 import type { CommandExecutionRequestApprovalParams } from "./protocol/v2/CommandExecutionRequestApprovalParams.js";
 import type { ErrorNotification } from "./protocol/v2/ErrorNotification.js";
@@ -69,6 +69,8 @@ export interface TurnExecutionResult {
   eventSeq?: number;
   eventFile?: string;
   waitCommand?: string;
+  outputTruncated?: boolean;
+  fullOutputPath?: string;
   error?: unknown;
 }
 
@@ -760,7 +762,7 @@ export class CodexAppServerClient {
     }, Boolean).then(() => {
       tracker.storageFailure = undefined;
       this.trackers.delete(tracker.job.jobId);
-      this.emitJobEvent(tracker.job, "terminal", { result });
+      this.emitJobEvent(tracker.job, "terminal", { result: compactTurnResult(result) });
     }).catch((error) => {
       tracker.storageFailure = storageError(error, tracker.job.jobId);
     }).finally(() => {
@@ -984,8 +986,19 @@ export class CodexAppServerClient {
     return { data, nextCursor: null };
   }
 
-  runTurn(input: Submission & { prompt: string }): Promise<TurnExecutionResult> {
-    return this.submit(input, "turn", input.prompt);
+  runTurn(input: Submission & { prompt: string; contextFiles?: string[] }): Promise<TurnExecutionResult> {
+    let prompt = input.prompt;
+    if (input.contextFiles !== undefined) {
+      if (!Array.isArray(input.contextFiles) || !input.contextFiles.every((file) => typeof file === "string" && file.trim().length > 0)) {
+        throw new OrchestratorError("INVALID_ARGUMENT", "context_files must be an array of non-empty strings");
+      }
+      const files = [...new Set(input.contextFiles.map((file) => file.trim()))];
+      if (files.length > 0) {
+        prompt = "[Reference files — read directly from disk instead of expecting inline copies]\n" +
+          files.map((file) => "- " + file).join("\n") + "\n\n" + input.prompt;
+      }
+    }
+    return this.submit(input, "turn", prompt);
   }
 
   runReview(input: Omit<Submission, "role"> & { targetType: string; branch?: string; commitSha?: string; instructions?: string }): Promise<TurnExecutionResult> {
@@ -1462,12 +1475,12 @@ export class CodexAppServerClient {
     return job.result;
   }
 
-  async result(conversationId: string, id: string): Promise<TurnExecutionResult> {
+  async result(conversationId: string, id: string, full = false): Promise<TurnExecutionResult> {
     this.ownedJob(conversationId, id);
     await this.recoverJob(id);
     const job = this.ownedJob(conversationId, id);
     const result = this.durableResult(job);
-    if (result) return result;
+    if (result) return full ? result : compactTurnResult(result);
     if (!this.ownerMayBeRunning(job)) throw this.dispatchUnknown(id, "Job owner exited before settlement");
     throw new OrchestratorError("RESULT_NOT_READY", "Job has no saved terminal result yet", true, false, id);
   }
@@ -1523,7 +1536,7 @@ export class CodexAppServerClient {
         const job = jobs(state)[id];
         if (!job) throw new OrchestratorError("JOB_NOT_FOUND", "Job not found");
         const result = this.durableResult(job);
-        if (result) return { ...result, effectiveTimeoutSec };
+        if (result) return { ...compactTurnResult(result), effectiveTimeoutSec };
         if (!tracker && !this.ownerMayBeRunning(job)) throw this.dispatchUnknown(id, "Job owner exited before settlement");
         if (remaining <= 0) {
           this.syncSnapshot(job.jobId);
