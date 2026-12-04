@@ -580,7 +580,7 @@ function diagnosticKind(value) {
 function sanitizedRoleMismatch(value) {
   const detail = typeof value === "string" ? value : "";
   if (!/thread settings differ from the role binding/i.test(detail)) return "";
-  const valuePattern = "(?:missing|other|configured|readOnly|workspaceWrite|dangerFullAccess|externalSandbox|read-only|workspace-write|danger-full-access|untrusted|on-request|never|none|minimal|low|medium|high|xhigh|max)";
+  const valuePattern = "(?:missing|other|configured|readOnly|workspaceWrite|dangerFullAccess|externalSandbox|read-only|workspace-write|danger-full-access|untrusted|on-request|never|none|minimal|low|medium|high|xhigh|max|ultra)";
   const pattern = new RegExp(`\\b(model|sandbox|approvalPolicy|reasoningEffort) expected=(${valuePattern}) actual=(${valuePattern})`, "g");
   const fields = [...detail.matchAll(pattern)].slice(0, 4).map((match) =>
     `${match[1]} expected=${match[2]} actual=${match[3]}`);
@@ -756,6 +756,7 @@ function hasSteerEvidence(outcome, turnId, trace) {
 
 function testLiveFixtureHelpers() {
   assert.doesNotThrow(() => assertLiveVersion("codex-cli 0.171.0", "0.171.0"));
+  assert.doesNotThrow(() => assertLiveVersion("codex-cli 0.174.0", "0.174.0"));
   assert.doesNotThrow(() => assertLiveVersion("codex-cli 0.171.0"));
   assert.throws(() => assertLiveVersion("codex-cli 0.172.0", "0.171.0"), /Expected codex-cli 0\.171\.0/);
   assert.throws(() => validateLiveBinary("codex.CMD", "win32"), /native Windows \.exe/);
@@ -785,6 +786,8 @@ function testLiveFixtureHelpers() {
   "sandbox expected=workspace-write actual=readOnly, approvalPolicy expected=never actual=other");
   assert.equal(liveErrorDetail("App Server thread settings differ from the role binding (sandbox expected=workspace-write actual=readOnly)"),
     "ROLE_SETTINGS_MISMATCH sandbox expected=workspace-write actual=readOnly");
+  assert.equal(sanitizedRoleMismatch("App Server thread settings differ from the role binding (reasoningEffort expected=ultra actual=high)"),
+    "reasoningEffort expected=ultra actual=high");
   assert.doesNotMatch(sanitizedRoleMismatch("App Server thread settings differ from the role binding (sandbox expected=workspace-write actual=secret-token)"),
     /secret-token/);
   assert.doesNotMatch(sanitizedRoleMismatch("App Server thread settings differ from the role binding (model expected=configured actual=gpt-sk_live_secret-token)"),

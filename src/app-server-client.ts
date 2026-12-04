@@ -11,22 +11,28 @@ import {
 import { isPathWithinRoot, resolvePathWithMissingTail, samePath } from "./filesystem-path.js";
 import { JobStore, jobs, payloadHash, reserved, storageError, storedError, type BindingChange, type BindingOutcome, type BindingReconciliation, type BindingResolution, type SteerRequest, type StoredJob } from "./job-store.js";
 import type { CommandExecutionRequestApprovalParams } from "./protocol/v2/CommandExecutionRequestApprovalParams.js";
+import type { ErrorNotification } from "./protocol/v2/ErrorNotification.js";
 import type { FileChangeRequestApprovalParams } from "./protocol/v2/FileChangeRequestApprovalParams.js";
 import type { McpServerElicitationRequestParams } from "./protocol/v2/McpServerElicitationRequestParams.js";
+import type { ModelListParams } from "./protocol/v2/ModelListParams.js";
 import type { ModelListResponse } from "./protocol/v2/ModelListResponse.js";
 import type { PermissionsRequestApprovalParams } from "./protocol/v2/PermissionsRequestApprovalParams.js";
 import type { ReviewStartParams } from "./protocol/v2/ReviewStartParams.js";
 import type { ReviewStartResponse } from "./protocol/v2/ReviewStartResponse.js";
 import type { ReviewTarget } from "./protocol/v2/ReviewTarget.js";
+import type { ThreadForkParams } from "./protocol/v2/ThreadForkParams.js";
 import type { ThreadForkResponse } from "./protocol/v2/ThreadForkResponse.js";
 import type { ThreadItem } from "./protocol/v2/ThreadItem.js";
+import type { ThreadReadParams } from "./protocol/v2/ThreadReadParams.js";
 import type { ThreadReadResponse } from "./protocol/v2/ThreadReadResponse.js";
+import type { ThreadResumeParams } from "./protocol/v2/ThreadResumeParams.js";
 import type { ThreadResumeResponse } from "./protocol/v2/ThreadResumeResponse.js";
 import type { ThreadStartParams } from "./protocol/v2/ThreadStartParams.js";
 import type { ThreadStartResponse } from "./protocol/v2/ThreadStartResponse.js";
 import type { ThreadTokenUsageUpdatedNotification } from "./protocol/v2/ThreadTokenUsageUpdatedNotification.js";
 import type { ToolRequestUserInputParams } from "./protocol/v2/ToolRequestUserInputParams.js";
 import type { Turn } from "./protocol/v2/Turn.js";
+import type { TurnInterruptParams } from "./protocol/v2/TurnInterruptParams.js";
 import type { TurnStartParams } from "./protocol/v2/TurnStartParams.js";
 import type { TurnStartResponse } from "./protocol/v2/TurnStartResponse.js";
 import type { TurnSteerParams } from "./protocol/v2/TurnSteerParams.js";
@@ -209,7 +215,7 @@ const sandboxModes: Record<string, SandboxMode> = {
 const sandboxProtocolModes = [...Object.keys(sandboxModes), "externalSandbox"];
 
 const approvalPolicies = ["untrusted", "on-request", "never"] as const;
-const reasoningEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const reasoningEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
 
 function safeMismatchEnum(value: unknown, allowed: readonly string[]): string {
   if (value === undefined || value === null || value === "") return "missing";
@@ -327,7 +333,7 @@ function workspacesOverlap(a: readonly string[], b: readonly string[]): boolean 
   catch { return true; }
 }
 
-function resumeSettings(slot: RoleSlot, cwd: string) {
+function resumeSettings(slot: RoleSlot, cwd: string): Omit<ThreadResumeParams, "threadId"> {
   return {
     cwd, model: slot.model, sandbox: slot.sandbox, approvalPolicy: slot.approvalPolicy,
     config: slot.reasoningEffort ? { model_reasoning_effort: slot.reasoningEffort } : undefined,
@@ -536,6 +542,15 @@ export class CodexAppServerClient {
         this.bufferEvent(pending, event);
         return;
       }
+    } else if (message.method === "mcpServer/elicitation/request" && isRecord(message.params) &&
+        validProtocolId(message.params.threadId) && message.params.turnId == null) {
+      const matches = [...this.routes.values()].filter((tracker) =>
+        tracker.transport === transport && !tracker.sealed && sameThreadId(tracker.slot.threadId, message.params && (message.params as { threadId: string }).threadId));
+      if (matches.length === 1) {
+        const tracker = matches[0];
+        this.applyEvent(tracker, { threadId: message.params.threadId, turnId: tracker.turnId, message });
+        return;
+      }
     }
     if (validRpcId(message.id)) this.rejectRequest(transport, message.id);
   }
@@ -586,6 +601,13 @@ export class CodexAppServerClient {
       case "thread/compacted":
         tracker.compacted = true;
         break;
+      case "error": {
+        const notification = message.params as ErrorNotification;
+        if (isRecord(notification?.error) && typeof notification.error.message === "string") {
+          this.progress(tracker, `error (${notification.willRetry ? "retrying" : "fatal"}): ${notification.error.message}`);
+        }
+        break;
+      }
       case "turn/completed":
         this.acceptTerminal(tracker, (message.params as { turn: Turn }).turn);
         break;
@@ -762,10 +784,14 @@ export class CodexAppServerClient {
         const risk = isHighRiskCommand(info.command, config?.highRiskCommandPatterns ?? []);
         const availableDecisions = info.availableDecisions ?? approvalDecisions;
         const autoAccept = !!config?.autoApproveNonHighRisk && typeof info.command === "string" && !!info.command.trim() &&
-          !info.additionalPermissions && !info.networkApprovalContext && !risk.highRisk && info.kind !== "humanCommand" &&
-          availableDecisions.includes("accept");
+          !info.additionalPermissions && !info.networkApprovalContext && !risk.highRisk &&
+          (info.kind === undefined || info.kind === "command") && availableDecisions.includes("accept");
         park("command_approval", "Command approval required: " + (info.command || "(unknown)"), {
-          command: info.command, cwd: info.cwd, reason: info.reason, kind: info.kind, highRiskMatched: risk.matchedPattern,
+          command: info.command, cwd: info.cwd, reason: info.reason, kind: info.kind,
+          approvalId: info.approvalId, environmentId: info.environmentId,
+          proposedExecpolicyAmendment: info.proposedExecpolicyAmendment,
+          proposedNetworkPolicyAmendments: info.proposedNetworkPolicyAmendments,
+          highRiskMatched: risk.matchedPattern,
           availableDecisions, additionalPermissions: info.additionalPermissions,
           networkApprovalContext: info.networkApprovalContext,
         }, autoAccept);
@@ -872,7 +898,19 @@ export class CodexAppServerClient {
 
   async listModels(includeHidden = false): Promise<ModelListResponse> {
     const deadline = performance.now() + PRE_WAIT_MS;
-    return (await this.ensureStarted(deadline)).request("model/list", { includeHidden }, { deadline });
+    const transport = await this.ensureStarted(deadline);
+    const data: ModelListResponse["data"] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | null | undefined;
+    for (let page = 0; page < 20; page++) {
+      const params: ModelListParams = { includeHidden, ...(cursor ? { cursor } : {}) };
+      const response = await transport.request<ModelListResponse>("model/list", params, { deadline });
+      data.push(...(response.data ?? []));
+      if (!validProtocolId(response.nextCursor) || seenCursors.has(response.nextCursor)) break;
+      seenCursors.add(response.nextCursor);
+      cursor = response.nextCursor;
+    }
+    return { data, nextCursor: null };
   }
 
   runTurn(input: Submission & { prompt: string }): Promise<TurnExecutionResult> {
@@ -1069,9 +1107,10 @@ export class CodexAppServerClient {
           this.assertJobBindingAvailable(latest, current, existing.threadId);
           current.workspaceScopeUnresolved = true;
         });
-        const response = await transport.request<ThreadResumeResponse>("thread/resume", {
+        const resumeParams: ThreadResumeParams = {
           threadId: existing.threadId, ...resumeSettings(existing, job.canonicalCwd),
-        }, { deadline, mutation: true, jobId: job.jobId,
+        };
+        const response = await transport.request<ThreadResumeResponse>("thread/resume", resumeParams, { deadline, mutation: true, jobId: job.jobId,
           aroundWrite: this.guardWrite((state) => this.assertJobBindingAvailable(state, job, existing.threadId)) }).catch(unverifiedResume);
         if (!sameThreadId(response?.thread?.id, existing.threadId)) {
           throw new UnverifiedThreadError("Resume returned an invalid or different thread ID");
@@ -1269,18 +1308,22 @@ export class CodexAppServerClient {
   }
   private interactionResponse(entry: PendingServerInteraction, raw: unknown): unknown {
     const { kind, payload } = entry.summary;
-    const invalid = () => new OrchestratorError("INVALID_ARGUMENT", "Response does not match the interaction's offered options");
+    const invalid = (detail: string) =>
+      new OrchestratorError("INVALID_ARGUMENT", `Response does not match the interaction's offered options (${detail})`);
     if (kind === "command_approval" || kind === "file_approval") {
       const decision = isRecord(raw) ? raw.decision : raw;
       const choices = isRecord(payload) && Array.isArray(payload.availableDecisions) ? payload.availableDecisions : approvalDecisions;
-      if (!choices.some((choice) => isDeepStrictEqual(choice, decision))) throw invalid();
+      if (!choices.some((choice) => isDeepStrictEqual(choice, decision))) {
+        throw invalid(`kind=${kind}; offered=${JSON.stringify(choices).slice(0, 600)}`);
+      }
       return { decision };
     }
     if (kind === "user_input") {
-      if (!isRecord(raw)) throw invalid();
-      const answers = Object.hasOwn(raw, "answers") ? raw.answers : raw;
-      if (!isRecord(answers) || !Object.keys(answers).length) throw invalid();
       const questions = (payload as ToolRequestUserInputParams).questions;
+      const hint = `kind=user_input; expected={ answers: { <questionId>: <label> } }; questionIds=${questions.map((q) => q.id).join(",")}`;
+      if (!isRecord(raw)) throw invalid(hint);
+      const answers = Object.hasOwn(raw, "answers") ? raw.answers : raw;
+      if (!isRecord(answers) || !Object.keys(answers).length) throw invalid(hint);
       const normalized: Array<[string, { answers: string[] }]> = [];
       for (const [id, value] of Object.entries(answers)) {
         const question = questions.find((question) => question.id === id);
@@ -1289,7 +1332,7 @@ export class CodexAppServerClient {
         if (!question || !Array.isArray(values) || !values.length ||
             !values.every((answer) => typeof answer === "string" &&
               (question.isOther || !question.options?.length || question.options.some((option) => option.label === answer)))) {
-          throw invalid();
+          throw invalid(hint);
         }
         normalized.push([id, { answers: values }]);
       }
@@ -1299,19 +1342,24 @@ export class CodexAppServerClient {
       if (raw === "decline" || raw === "cancel" || raw === "turn" || raw === "session") {
         return { permissions: {}, scope: raw === "session" ? "session" : "turn" };
       }
-      if (!isRecord(raw) || !isRecord(raw.permissions) || (raw.scope !== "turn" && raw.scope !== "session") ||
-          (raw.strictAutoReview !== undefined && typeof raw.strictAutoReview !== "boolean")) throw invalid();
       const requested = (payload as PermissionsRequestApprovalParams).permissions;
-      if (!Object.entries(raw.permissions).every(([key, value]) =>
-        (key === "network" || key === "fileSystem") && value !== null && isDeepStrictEqual(value, requested?.[key]))) {
-        throw invalid();
+      const hint = `kind=permissions_approval; expected={ permissions: <subset of requested>, scope: "turn"|"session" } or "decline"|"cancel"; requested=${JSON.stringify(requested ?? {}).slice(0, 400)}`;
+      if (!isRecord(raw) || !isRecord(raw.permissions) || (raw.scope !== "turn" && raw.scope !== "session") ||
+          (raw.strictAutoReview !== undefined && typeof raw.strictAutoReview !== "boolean")) throw invalid(hint);
+      const granted: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(raw.permissions)) {
+        if (key !== "network" && key !== "fileSystem") throw invalid(hint);
+        if (value === null || value === undefined) continue;
+        if (!isDeepStrictEqual(value, requested?.[key])) throw invalid(hint);
+        granted[key] = value;
       }
-      return { permissions: raw.permissions, scope: raw.scope, strictAutoReview: raw.strictAutoReview };
+      return { permissions: granted, scope: raw.scope, ...(raw.strictAutoReview !== undefined && { strictAutoReview: raw.strictAutoReview }) };
     }
+    const hint = 'kind=elicitation; expected="accept"|"decline"|"cancel" or { action, content?, _meta? }';
     const action = isRecord(raw) ? raw.action : raw;
-    if (action !== "accept" && action !== "decline" && action !== "cancel") throw invalid();
+    if (action !== "accept" && action !== "decline" && action !== "cancel") throw invalid(hint);
     if (isRecord(raw) && ((raw.content != null && !isRecord(raw.content)) || (raw._meta != null && !isRecord(raw._meta)))) {
-      throw invalid();
+      throw invalid(hint);
     }
     const content = action === "accept" && isRecord(raw) ? raw.content ?? null : null;
     return { action, content, _meta: isRecord(raw) ? raw._meta ?? null : null };
@@ -1500,7 +1548,8 @@ export class CodexAppServerClient {
         const send = await claim;
         if (send && !this.stopping && !tracker.sealed && tracker.transport === this.transport) {
           try {
-            await tracker.transport.request("turn/interrupt", { threadId: job.threadId, turnId: job.turnId },
+            const interruptParams: TurnInterruptParams = { threadId: tracker.slot.threadId, turnId: tracker.turnId };
+            await tracker.transport.request("turn/interrupt", interruptParams,
               { mutation: true, jobId: job.jobId });
           } catch (error) {
             if (!tracker.sealed) {
@@ -2049,9 +2098,10 @@ export class CodexAppServerClient {
       const transport = await this.ensureStarted(deadline);
       let response: ThreadForkResponse;
       try {
-        response = await transport.request<ThreadForkResponse>("thread/fork", {
+        const forkParams: ThreadForkParams = {
           threadId: source.threadId, ...resumeSettings(source, canonical), ephemeral: false, deferGoalContinuation: true,
-        }, { deadline, mutation: true, aroundWrite: this.guardWrite((state) => {
+        };
+        response = await transport.request<ThreadForkResponse>("thread/fork", forkParams, { deadline, mutation: true, aroundWrite: this.guardWrite((state) => {
           this.assertBindingIdle(state, conversationId, role, source.threadId, opId);
           this.assertForkWorkspaceIdle(state, source, opId);
         }) });
@@ -2098,8 +2148,8 @@ export class CodexAppServerClient {
       const expectedCwd = input.cwd ?? source?.cwd ?? conv.cwd;
       const expected = expectedCwd ? checkWorkspace(expectedCwd, conv, source) : undefined;
       const transport = await this.ensureStarted(deadline);
-      const params = { threadId: input.threadId };
-      const read = await transport.request<ThreadReadResponse>("thread/read", { ...params, includeTurns: false }, { deadline });
+      const readParams: ThreadReadParams = { threadId: input.threadId, includeTurns: false };
+      const read = await transport.request<ThreadReadResponse>("thread/read", readParams, { deadline });
       const readId = read?.thread?.id;
       if (!sameThreadId(readId, input.threadId)) {
         throw new UnverifiedThreadError("Invalid target thread ID", undefined, readId);
@@ -2115,7 +2165,8 @@ export class CodexAppServerClient {
       if (!readScope.complete) throw new UnverifiedThreadError("Target thread has an unverifiable workspace scope", readScope, readId);
       const canonical = checkWorkspace(read.thread.cwd, conv, source);
       if (expected && !samePath(canonical, expected)) throw new OrchestratorError("WORKSPACE_MISMATCH", "Target thread has a different workspace");
-      const resumed = await transport.request<ThreadResumeResponse>("thread/resume", { ...params, excludeTurns: true }, {
+      const resumeParams: ThreadResumeParams = { threadId: input.threadId, excludeTurns: true };
+      const resumed = await transport.request<ThreadResumeResponse>("thread/resume", resumeParams, {
         deadline, mutation: true, aroundWrite: this.guardWrite((state) => {
           this.assertBindingIdle(state, input.conversationId, input.role, input.threadId, opId);
           if (role.sandbox !== "read-only") {

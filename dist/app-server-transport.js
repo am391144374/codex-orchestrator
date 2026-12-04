@@ -1,4 +1,15 @@
 import { spawn } from "node:child_process";
+export const OPT_OUT_NOTIFICATION_METHODS = [
+    "item/agentMessage/delta",
+    "item/plan/delta",
+    "item/reasoning/textDelta",
+    "item/reasoning/summaryTextDelta",
+    "item/reasoning/summaryPartAdded",
+    "item/commandExecution/outputDelta",
+    "item/fileChange/outputDelta",
+    "rawResponseItem/completed",
+    "rawResponse/completed",
+];
 export class OrchestratorError extends Error {
     code;
     retryable;
@@ -75,6 +86,7 @@ export class AppServerTransport {
     drainError;
     drainTimer;
     stopped;
+    serverInfo;
     constructor(generation, config, onMessage, onLoss) {
         this.generation = generation;
         this.onMessage = onMessage;
@@ -109,11 +121,17 @@ export class AppServerTransport {
         });
     }
     async initialize(deadline) {
-        await this.request("initialize", {
-            clientInfo: { name: "codex-orchestrator", version: "0.1.1" },
-            capabilities: { experimentalApi: true, requestAttestation: false },
-        }, { deadline });
-        await this.send({ method: "initialized", params: {} }, deadline);
+        const params = {
+            clientInfo: { name: "codex-orchestrator", title: "Codex Orchestrator", version: "0.1.1" },
+            capabilities: {
+                experimentalApi: true,
+                requestAttestation: false,
+                optOutNotificationMethods: [...OPT_OUT_NOTIFICATION_METHODS],
+            },
+        };
+        this.serverInfo = await this.request("initialize", params, { deadline });
+        const initialized = { method: "initialized" };
+        await this.send(initialized, deadline);
         this.starting = false;
     }
     request(method, params, options = {}) {

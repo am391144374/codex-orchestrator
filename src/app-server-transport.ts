@@ -1,5 +1,20 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { type OrchestratorConfig } from "./config.js";
+import type { ClientNotification } from "./protocol/ClientNotification.js";
+import type { InitializeParams } from "./protocol/InitializeParams.js";
+import type { InitializeResponse } from "./protocol/InitializeResponse.js";
+
+export const OPT_OUT_NOTIFICATION_METHODS: readonly string[] = [
+  "item/agentMessage/delta",
+  "item/plan/delta",
+  "item/reasoning/textDelta",
+  "item/reasoning/summaryTextDelta",
+  "item/reasoning/summaryPartAdded",
+  "item/commandExecution/outputDelta",
+  "item/fileChange/outputDelta",
+  "rawResponseItem/completed",
+  "rawResponse/completed",
+];
 
 export class OrchestratorError extends Error {
   constructor(
@@ -96,6 +111,7 @@ export class AppServerTransport {
   private drainError?: OrchestratorError;
   private drainTimer?: NodeJS.Timeout;
   private stopped?: Promise<void>;
+  serverInfo?: InitializeResponse;
 
   constructor(
     readonly generation: number,
@@ -131,11 +147,17 @@ export class AppServerTransport {
   }
 
   async initialize(deadline: number): Promise<void> {
-    await this.request("initialize", {
-      clientInfo: { name: "codex-orchestrator", version: "0.1.1" },
-      capabilities: { experimentalApi: true, requestAttestation: false },
-    }, { deadline });
-    await this.send({ method: "initialized", params: {} }, deadline);
+    const params: InitializeParams = {
+      clientInfo: { name: "codex-orchestrator", title: "Codex Orchestrator", version: "0.1.1" },
+      capabilities: {
+        experimentalApi: true,
+        requestAttestation: false,
+        optOutNotificationMethods: [...OPT_OUT_NOTIFICATION_METHODS],
+      },
+    };
+    this.serverInfo = await this.request<InitializeResponse>("initialize", params, { deadline });
+    const initialized: ClientNotification = { method: "initialized" };
+    await this.send(initialized, deadline);
     this.starting = false;
   }
 

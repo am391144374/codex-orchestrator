@@ -88,7 +88,7 @@ const TOOLS = [
   {
     name: "codex_reply",
     description:
-      "Reply to a paused Codex interaction (high-risk command approval or item/tool/requestUserInput Plan A/B choice) so the paused turn resumes in place without breaking prompt cache.",
+      "Reply to a paused Codex interaction (command_approval, file_approval, permissions_approval, user_input, or elicitation) so the paused turn resumes in place without breaking prompt cache.",
     inputSchema: {
       type: "object",
       properties: {
@@ -96,7 +96,7 @@ const TOOLS = [
         interaction_id: { type: "string" },
         response: {
           description:
-            "For approvals: 'accept' | 'acceptForSession' | 'decline' | 'cancel'. For user_input: { answers: { <questionId>: 'selected label' } }.",
+            "Must match the interaction kind and offered options: command_approval -> exact entry from interaction.payload.availableDecisions (may omit 'acceptForSession' and offer 'accept' or an amendment object); file_approval -> 'accept' | 'acceptForSession' | 'decline' | 'cancel'; permissions_approval -> { permissions: <subset of interaction.payload.permissions>, scope: 'turn' | 'session' } or 'decline' | 'cancel'; user_input -> { answers: { <questionId>: '<selected label>' } }; elicitation -> 'accept' | 'decline' | 'cancel' or { action, content?, _meta? }.",
         },
         timeout_sec: {
           type: "number",

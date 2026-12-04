@@ -44,7 +44,7 @@ const sandboxModes = {
 };
 const sandboxProtocolModes = [...Object.keys(sandboxModes), "externalSandbox"];
 const approvalPolicies = ["untrusted", "on-request", "never"];
-const reasoningEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const reasoningEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 function safeMismatchEnum(value, allowed) {
     if (value === undefined || value === null || value === "")
         return "missing";
@@ -371,6 +371,15 @@ export class CodexAppServerClient {
                 return;
             }
         }
+        else if (message.method === "mcpServer/elicitation/request" && isRecord(message.params) &&
+            validProtocolId(message.params.threadId) && message.params.turnId == null) {
+            const matches = [...this.routes.values()].filter((tracker) => tracker.transport === transport && !tracker.sealed && sameThreadId(tracker.slot.threadId, message.params && message.params.threadId));
+            if (matches.length === 1) {
+                const tracker = matches[0];
+                this.applyEvent(tracker, { threadId: message.params.threadId, turnId: tracker.turnId, message });
+                return;
+            }
+        }
         if (validRpcId(message.id))
             this.rejectRequest(transport, message.id);
     }
@@ -423,6 +432,13 @@ export class CodexAppServerClient {
             case "thread/compacted":
                 tracker.compacted = true;
                 break;
+            case "error": {
+                const notification = message.params;
+                if (isRecord(notification?.error) && typeof notification.error.message === "string") {
+                    this.progress(tracker, `error (${notification.willRetry ? "retrying" : "fatal"}): ${notification.error.message}`);
+                }
+                break;
+            }
             case "turn/completed":
                 this.acceptTerminal(tracker, message.params.turn);
                 break;
@@ -612,10 +628,14 @@ export class CodexAppServerClient {
                 const risk = isHighRiskCommand(info.command, config?.highRiskCommandPatterns ?? []);
                 const availableDecisions = info.availableDecisions ?? approvalDecisions;
                 const autoAccept = !!config?.autoApproveNonHighRisk && typeof info.command === "string" && !!info.command.trim() &&
-                    !info.additionalPermissions && !info.networkApprovalContext && !risk.highRisk && info.kind !== "humanCommand" &&
-                    availableDecisions.includes("accept");
+                    !info.additionalPermissions && !info.networkApprovalContext && !risk.highRisk &&
+                    (info.kind === undefined || info.kind === "command") && availableDecisions.includes("accept");
                 park("command_approval", "Command approval required: " + (info.command || "(unknown)"), {
-                    command: info.command, cwd: info.cwd, reason: info.reason, kind: info.kind, highRiskMatched: risk.matchedPattern,
+                    command: info.command, cwd: info.cwd, reason: info.reason, kind: info.kind,
+                    approvalId: info.approvalId, environmentId: info.environmentId,
+                    proposedExecpolicyAmendment: info.proposedExecpolicyAmendment,
+                    proposedNetworkPolicyAmendments: info.proposedNetworkPolicyAmendments,
+                    highRiskMatched: risk.matchedPattern,
                     availableDecisions, additionalPermissions: info.additionalPermissions,
                     networkApprovalContext: info.networkApprovalContext,
                 }, autoAccept);
@@ -729,7 +749,20 @@ export class CodexAppServerClient {
     }
     async listModels(includeHidden = false) {
         const deadline = performance.now() + PRE_WAIT_MS;
-        return (await this.ensureStarted(deadline)).request("model/list", { includeHidden }, { deadline });
+        const transport = await this.ensureStarted(deadline);
+        const data = [];
+        const seenCursors = new Set();
+        let cursor;
+        for (let page = 0; page < 20; page++) {
+            const params = { includeHidden, ...(cursor ? { cursor } : {}) };
+            const response = await transport.request("model/list", params, { deadline });
+            data.push(...(response.data ?? []));
+            if (!validProtocolId(response.nextCursor) || seenCursors.has(response.nextCursor))
+                break;
+            seenCursors.add(response.nextCursor);
+            cursor = response.nextCursor;
+        }
+        return { data, nextCursor: null };
     }
     runTurn(input) {
         return this.submit(input, "turn", input.prompt);
@@ -948,9 +981,10 @@ export class CodexAppServerClient {
                     this.assertJobBindingAvailable(latest, current, existing.threadId);
                     current.workspaceScopeUnresolved = true;
                 });
-                const response = await transport.request("thread/resume", {
+                const resumeParams = {
                     threadId: existing.threadId, ...resumeSettings(existing, job.canonicalCwd),
-                }, { deadline, mutation: true, jobId: job.jobId,
+                };
+                const response = await transport.request("thread/resume", resumeParams, { deadline, mutation: true, jobId: job.jobId,
                     aroundWrite: this.guardWrite((state) => this.assertJobBindingAvailable(state, job, existing.threadId)) }).catch(unverifiedResume);
                 if (!sameThreadId(response?.thread?.id, existing.threadId)) {
                     throw new UnverifiedThreadError("Resume returned an invalid or different thread ID");
@@ -1164,21 +1198,23 @@ export class CodexAppServerClient {
     }
     interactionResponse(entry, raw) {
         const { kind, payload } = entry.summary;
-        const invalid = () => new OrchestratorError("INVALID_ARGUMENT", "Response does not match the interaction's offered options");
+        const invalid = (detail) => new OrchestratorError("INVALID_ARGUMENT", `Response does not match the interaction's offered options (${detail})`);
         if (kind === "command_approval" || kind === "file_approval") {
             const decision = isRecord(raw) ? raw.decision : raw;
             const choices = isRecord(payload) && Array.isArray(payload.availableDecisions) ? payload.availableDecisions : approvalDecisions;
-            if (!choices.some((choice) => isDeepStrictEqual(choice, decision)))
-                throw invalid();
+            if (!choices.some((choice) => isDeepStrictEqual(choice, decision))) {
+                throw invalid(`kind=${kind}; offered=${JSON.stringify(choices).slice(0, 600)}`);
+            }
             return { decision };
         }
         if (kind === "user_input") {
+            const questions = payload.questions;
+            const hint = `kind=user_input; expected={ answers: { <questionId>: <label> } }; questionIds=${questions.map((q) => q.id).join(",")}`;
             if (!isRecord(raw))
-                throw invalid();
+                throw invalid(hint);
             const answers = Object.hasOwn(raw, "answers") ? raw.answers : raw;
             if (!isRecord(answers) || !Object.keys(answers).length)
-                throw invalid();
-            const questions = payload.questions;
+                throw invalid(hint);
             const normalized = [];
             for (const [id, value] of Object.entries(answers)) {
                 const question = questions.find((question) => question.id === id);
@@ -1187,7 +1223,7 @@ export class CodexAppServerClient {
                 if (!question || !Array.isArray(values) || !values.length ||
                     !values.every((answer) => typeof answer === "string" &&
                         (question.isOther || !question.options?.length || question.options.some((option) => option.label === answer)))) {
-                    throw invalid();
+                    throw invalid(hint);
                 }
                 normalized.push([id, { answers: values }]);
             }
@@ -1197,20 +1233,29 @@ export class CodexAppServerClient {
             if (raw === "decline" || raw === "cancel" || raw === "turn" || raw === "session") {
                 return { permissions: {}, scope: raw === "session" ? "session" : "turn" };
             }
+            const requested = payload.permissions;
+            const hint = `kind=permissions_approval; expected={ permissions: <subset of requested>, scope: "turn"|"session" } or "decline"|"cancel"; requested=${JSON.stringify(requested ?? {}).slice(0, 400)}`;
             if (!isRecord(raw) || !isRecord(raw.permissions) || (raw.scope !== "turn" && raw.scope !== "session") ||
                 (raw.strictAutoReview !== undefined && typeof raw.strictAutoReview !== "boolean"))
-                throw invalid();
-            const requested = payload.permissions;
-            if (!Object.entries(raw.permissions).every(([key, value]) => (key === "network" || key === "fileSystem") && value !== null && isDeepStrictEqual(value, requested?.[key]))) {
-                throw invalid();
+                throw invalid(hint);
+            const granted = {};
+            for (const [key, value] of Object.entries(raw.permissions)) {
+                if (key !== "network" && key !== "fileSystem")
+                    throw invalid(hint);
+                if (value === null || value === undefined)
+                    continue;
+                if (!isDeepStrictEqual(value, requested?.[key]))
+                    throw invalid(hint);
+                granted[key] = value;
             }
-            return { permissions: raw.permissions, scope: raw.scope, strictAutoReview: raw.strictAutoReview };
+            return { permissions: granted, scope: raw.scope, ...(raw.strictAutoReview !== undefined && { strictAutoReview: raw.strictAutoReview }) };
         }
+        const hint = 'kind=elicitation; expected="accept"|"decline"|"cancel" or { action, content?, _meta? }';
         const action = isRecord(raw) ? raw.action : raw;
         if (action !== "accept" && action !== "decline" && action !== "cancel")
-            throw invalid();
+            throw invalid(hint);
         if (isRecord(raw) && ((raw.content != null && !isRecord(raw.content)) || (raw._meta != null && !isRecord(raw._meta)))) {
-            throw invalid();
+            throw invalid(hint);
         }
         const content = action === "accept" && isRecord(raw) ? raw.content ?? null : null;
         return { action, content, _meta: isRecord(raw) ? raw._meta ?? null : null };
@@ -1425,7 +1470,8 @@ export class CodexAppServerClient {
                 const send = await claim;
                 if (send && !this.stopping && !tracker.sealed && tracker.transport === this.transport) {
                     try {
-                        await tracker.transport.request("turn/interrupt", { threadId: job.threadId, turnId: job.turnId }, { mutation: true, jobId: job.jobId });
+                        const interruptParams = { threadId: tracker.slot.threadId, turnId: tracker.turnId };
+                        await tracker.transport.request("turn/interrupt", interruptParams, { mutation: true, jobId: job.jobId });
                     }
                     catch (error) {
                         if (!tracker.sealed) {
@@ -2006,9 +2052,10 @@ export class CodexAppServerClient {
             const transport = await this.ensureStarted(deadline);
             let response;
             try {
-                response = await transport.request("thread/fork", {
+                const forkParams = {
                     threadId: source.threadId, ...resumeSettings(source, canonical), ephemeral: false, deferGoalContinuation: true,
-                }, { deadline, mutation: true, aroundWrite: this.guardWrite((state) => {
+                };
+                response = await transport.request("thread/fork", forkParams, { deadline, mutation: true, aroundWrite: this.guardWrite((state) => {
                         this.assertBindingIdle(state, conversationId, role, source.threadId, opId);
                         this.assertForkWorkspaceIdle(state, source, opId);
                     }) });
@@ -2062,8 +2109,8 @@ export class CodexAppServerClient {
             const expectedCwd = input.cwd ?? source?.cwd ?? conv.cwd;
             const expected = expectedCwd ? checkWorkspace(expectedCwd, conv, source) : undefined;
             const transport = await this.ensureStarted(deadline);
-            const params = { threadId: input.threadId };
-            const read = await transport.request("thread/read", { ...params, includeTurns: false }, { deadline });
+            const readParams = { threadId: input.threadId, includeTurns: false };
+            const read = await transport.request("thread/read", readParams, { deadline });
             const readId = read?.thread?.id;
             if (!sameThreadId(readId, input.threadId)) {
                 throw new UnverifiedThreadError("Invalid target thread ID", undefined, readId);
@@ -2080,7 +2127,8 @@ export class CodexAppServerClient {
             const canonical = checkWorkspace(read.thread.cwd, conv, source);
             if (expected && !samePath(canonical, expected))
                 throw new OrchestratorError("WORKSPACE_MISMATCH", "Target thread has a different workspace");
-            const resumed = await transport.request("thread/resume", { ...params, excludeTurns: true }, {
+            const resumeParams = { threadId: input.threadId, excludeTurns: true };
+            const resumed = await transport.request("thread/resume", resumeParams, {
                 deadline, mutation: true, aroundWrite: this.guardWrite((state) => {
                     this.assertBindingIdle(state, input.conversationId, input.role, input.threadId, opId);
                     if (role.sandbox !== "read-only") {

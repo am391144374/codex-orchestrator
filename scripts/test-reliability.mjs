@@ -339,6 +339,42 @@ const tests = {
       });
       assert.equal(answer.finalMessage, "USER_SELECTED:方案 B");
     }],
+    ["handshake-and-paginated-models", async (f) => {
+      const c = f.start("handshake-models", { faults: { "model/list": "paginated" } });
+      const catalog = await c.mcp.callTool("codex_models", {});
+      assert.deepEqual(catalog.models.map((m) => m.model), ["gpt-6.2-sol", "gpt-6.2-astra"]);
+      assert.equal(c.method("model/list").length, 2);
+      const initReq = c.method("initialize")[0]?.message;
+      assert.equal(initReq?.params?.clientInfo?.title, "Codex Orchestrator");
+      assert.equal(initReq?.params?.capabilities?.experimentalApi, true);
+      assert.equal(initReq?.params?.capabilities?.requestAttestation, false);
+      assert.ok(Array.isArray(initReq?.params?.capabilities?.optOutNotificationMethods));
+      assert.ok(initReq.params.capabilities.optOutNotificationMethods.includes("item/agentMessage/delta"));
+      const initializedNotif = c.method("initialized")[0]?.message;
+      assert.ok(initializedNotif && !Object.hasOwn(initializedNotif, "params"));
+    }],
+    ["error-notification-progress", async (f) => {
+      const c = f.start("error-progress", { faults: { "turn/start": "hold" } });
+      const active = await turn(c, f, "WAIT_ERROR");
+      await c.sendControl({
+        action: "frames",
+        messages: [notification("error", {
+          threadId: active.threadId,
+          turnId: active.turnId,
+          willRetry: true,
+          error: { message: "transient upstream hiccup", codexErrorInfo: "Other", additionalDetails: null },
+        })],
+      });
+      const waiting = await until(async () => {
+        const res = await session(c, "wait", { job_id: jobId(active), timeout_sec: 1 });
+        return res.recentProgress?.some((line) => line.includes("error (retrying): transient upstream hiccup")) ? res : false;
+      }, "error progress captured");
+      assert.equal(waiting.status, "running");
+      await finish(c, active, { text: "RECOVERED" });
+      const settled = await session(c, "wait", { job_id: jobId(active), timeout_sec: 1 });
+      assert.equal(settled.status, "completed");
+      assert.equal(settled.finalMessage, "RECOVERED");
+    }],
   ],
   F02: [
     ["queued-steer-rechecks-interaction-at-write", async (f) => {
@@ -1313,6 +1349,159 @@ const tests = {
       assert.equal(replies.length, 0, "A stale interaction response reached the new mock generation");
       expectError(stale, ["STALE_INTERACTION"]);
       assert.equal((await session(c, "wait")).interaction.payload.questions[0].id, "new-question");
+    }],
+    ["non-command-approvals-require-user", async (f) => {
+      const c = f.start("non-command", { faults: { "turn/start": "hold" } });
+      const active = await turn(c, f, "WAIT_APPROVAL_KINDS");
+      await c.sendControl({
+        action: "approval", ...activeIds(active), requestId: 51, command: "ls",
+        extra: { kind: "writeStdin", approvalId: "cb-1" },
+      });
+      await c.sendControl({
+        action: "approval", ...activeIds(active), requestId: 52, command: "ls",
+        extra: { kind: "humanCommand" },
+      });
+      const pending = await until(() => {
+        const entries = f.state().conversations[identity].pendingInteractions;
+        return entries.length === 2 && entries;
+      }, "two non-command approvals parked");
+      assert.equal(pending[0].payload.kind, "writeStdin");
+      assert.equal(pending[0].payload.approvalId, "cb-1");
+      assert.equal(pending[1].payload.kind, "humanCommand");
+      assert.equal(wireReplies(c, 51).length, 0);
+      assert.equal(wireReplies(c, 52).length, 0);
+      await finish(c, active);
+      assert.equal((await session(c, "wait")).autoApprovedCount, 0);
+    }],
+    ["null-turnid-elicitation-routing", async (f) => {
+      const c = f.start("null-turn-elicit", { faults: { "turn/start": "hold" } });
+      const active = await turn(c, f, "WAIT_ELICITATION");
+      await c.sendControl({
+        action: "frames",
+        messages: [{
+          jsonrpc: "2.0",
+          id: 77,
+          method: "mcpServer/elicitation/request",
+          params: {
+            threadId: active.threadId,
+            turnId: null,
+            serverName: "github",
+            environmentId: null,
+            mode: "form",
+            _meta: null,
+            message: "Confirm repository scope",
+            requestedSchema: { type: "object", properties: { repo: { type: "string" } } },
+          },
+        }],
+      });
+      const paused = await session(c, "wait", { job_id: jobId(active), timeout_sec: 1 });
+      assert.equal(paused.status, "awaiting_interaction");
+      assert.equal(paused.interaction.kind, "elicitation");
+      await c.sendControl({
+        action: "frames",
+        messages: [{
+          jsonrpc: "2.0",
+          id: 78,
+          method: "mcpServer/elicitation/request",
+          params: {
+            threadId: "unknown-thread-id",
+            turnId: null,
+            serverName: "github",
+            environmentId: null,
+            mode: "form",
+            _meta: null,
+            message: "Unbound request",
+            requestedSchema: { type: "object", properties: {} },
+          },
+        }],
+      });
+      await until(() => wireReplies(c, 78).length === 1, "unbound null-turnId elicitation rejected");
+      assert.equal(wireReplies(c, 78)[0].message.error?.code, -32601);
+      const replyPromise = tool(c, "codex_reply", {
+        conversation_id: identity,
+        interaction_id: paused.interaction.interactionId,
+        response: { action: "accept", content: { repo: "codex" } },
+        timeout_sec: 1,
+      });
+      await until(() => wireReplies(c, 77).length === 1, "bound null-turnId elicitation reply sent");
+      assert.deepEqual(wireReplies(c, 77)[0].message.result, { action: "accept", content: { repo: "codex" }, _meta: null });
+      await finish(c, active, { text: "ELICITATION_DONE" });
+      const done = await replyPromise;
+      assert.equal(done.body.status, "completed");
+      assert.equal(done.body.finalMessage, "ELICITATION_DONE");
+    }],
+    ["restricted-approval-options-and-permissions-null-fields", async (f) => {
+      const c = f.start("restricted-options", { faults: { "turn/start": "hold" } });
+      const active = await turn(c, f, "RESTRICTED_OPTIONS");
+      await c.sendControl({
+        action: "approval", ...activeIds(active), requestId: 81, command: "git push origin main --force",
+        extra: { availableDecisions: ["accept", "decline", "cancel"] },
+      });
+      const pausedCmd = await session(c, "wait", { job_id: jobId(active), timeout_sec: 1 });
+      assert.equal(pausedCmd.status, "awaiting_interaction");
+      const hook = await f.hook("pre-invocation", { conversationId: identity, invocationNum: 0 });
+      assert.ok(hook.parsed?.injectSteps?.[0]?.systemMessage?.systemMessage?.includes('offered=["accept","decline","cancel"]'));
+      const badCmd = await tool(c, "codex_reply", {
+        conversation_id: identity,
+        interaction_id: pausedCmd.interaction.interactionId,
+        response: "acceptForSession",
+        timeout_sec: 1,
+      });
+      expectError(badCmd, ["INVALID_ARGUMENT"]);
+      assert.match(badCmd.body.message, /kind=command_approval/);
+      assert.ok(badCmd.body.message.includes('offered=["accept","decline","cancel"]'));
+      assert.equal(wireReplies(c, 81).length, 0);
+      await c.mcp.callTool("codex_reply", {
+        conversation_id: identity,
+        interaction_id: pausedCmd.interaction.interactionId,
+        response: "accept",
+        timeout_sec: 1,
+      });
+      assert.deepEqual(wireReplies(c, 81)[0].message.result, { decision: "accept" });
+
+      const fsGrant = { read: null, write: [f.workspace] };
+      await c.sendControl({
+        action: "frames",
+        messages: [{
+          jsonrpc: "2.0",
+          id: 82,
+          method: "item/permissions/requestApproval",
+          params: {
+            threadId: active.threadId,
+            turnId: active.turnId,
+            itemId: "perm-82",
+            environmentId: null,
+            startedAtMs: Date.now(),
+            cwd: f.workspace,
+            reason: "Need workspace write access",
+            permissions: { network: null, fileSystem: fsGrant },
+          },
+        }],
+      });
+      const pausedPerm = await session(c, "wait", { job_id: jobId(active), timeout_sec: 1 });
+      assert.equal(pausedPerm.status, "awaiting_interaction");
+      assert.equal(pausedPerm.interaction.kind, "permissions_approval");
+      const badPerm = await tool(c, "codex_reply", {
+        conversation_id: identity,
+        interaction_id: pausedPerm.interaction.interactionId,
+        response: "acceptForSession",
+        timeout_sec: 1,
+      });
+      expectError(badPerm, ["INVALID_ARGUMENT"]);
+      assert.match(badPerm.body.message, /kind=permissions_approval/);
+      assert.match(badPerm.body.message, /scope/);
+      const replyPerm = tool(c, "codex_reply", {
+        conversation_id: identity,
+        interaction_id: pausedPerm.interaction.interactionId,
+        response: { permissions: { network: null, fileSystem: fsGrant }, scope: "session" },
+        timeout_sec: 1,
+      });
+      await until(() => wireReplies(c, 82).length === 1, "permissions approval sent");
+      assert.deepEqual(wireReplies(c, 82)[0].message.result, { permissions: { fileSystem: fsGrant }, scope: "session" });
+      await finish(c, active, { text: "RESTRICTED_OK" });
+      const done = await replyPerm;
+      assert.equal(done.body.status, "completed");
+      assert.equal(done.body.finalMessage, "RESTRICTED_OK");
     }],
   ],
   F11: [

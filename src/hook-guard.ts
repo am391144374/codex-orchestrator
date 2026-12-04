@@ -122,7 +122,17 @@ export function evaluateHook(stage: string, input: HookPayload): Record<string, 
     const pending = answerableInteractions(state, conversationId);
     if (!pending.length) return {};
     try { new JobStore().syncDir(); } catch { return {}; }
-    const summary = pending.map((item) => "- " + item.interactionId + " (" + item.kind + ") " + item.summary).join("\n");
+    const summary = pending.map((item) => {
+      let suffix = "";
+      if ((item.kind === "command_approval" || item.kind === "file_approval") && isRecord(item.payload) && Array.isArray(item.payload.availableDecisions)) {
+        suffix = " | offered=" + JSON.stringify(item.payload.availableDecisions).slice(0, 400);
+      } else if (item.kind === "permissions_approval") {
+        suffix = ' | expected={ permissions, scope: "turn"|"session" } or "decline"|"cancel"';
+      } else if (item.kind === "elicitation") {
+        suffix = ' | expected="accept"|"decline"|"cancel" or { action, content?, _meta? }';
+      }
+      return "- " + item.interactionId + " (" + item.kind + ") " + item.summary + suffix;
+    }).join("\n");
     const message = "Codex is awaiting a reply for these interactions. Use codex_reply with the current conversation_id.\n" + summary;
     return { injectSteps: [{ systemMessage: { systemMessage: message } }] };
   }

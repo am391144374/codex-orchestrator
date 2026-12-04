@@ -214,7 +214,13 @@ function dispatch(message, mode) {
         defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "high", description: "High" }],
         upgrade: null, upgradeInfo: null,
       }));
-      send(result(id, { data, nextCursor: null }));
+      if (mode === "paginated") {
+        if (!params?.cursor) send(result(id, { data: [data[0]], nextCursor: "page-2" }));
+        else if (params.cursor === "page-2") send(result(id, { data: [data[1]], nextCursor: null }));
+        else send(error(id, -32602, "Unknown cursor"));
+      } else {
+        send(result(id, { data, nextCursor: null }));
+      }
       break;
     }
     case "thread/start": {
