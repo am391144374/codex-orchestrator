@@ -14,6 +14,7 @@ import { McpClient, linkDirectory, runHookRaw, sameFileIdentity } from "./test-e
 
 const script = fileURLToPath(import.meta.url);
 const mock = fileURLToPath(new URL("./mock-app-server.mjs", import.meta.url));
+const waitJobScript = fileURLToPath(new URL("../dist/wait-job.js", import.meta.url));
 const groupSignals = process.platform !== "win32";
 const responseLimit = 2200;
 const caseLimit = 30_000;
@@ -69,13 +70,15 @@ function processExists(pid) {
 function openFixture(root, label) {
   const dir = mkdtempSync(path.join(root, label + "-"));
   const data = path.join(dir, "data");
+  const eventDir = path.join(dir, "events");
   const codexHome = path.join(dir, "codex-home");
   const workspace = path.join(dir, "workspace");
   const otherWorkspace = path.join(dir, "other-workspace");
-  for (const fsPath of [data, codexHome, workspace, otherWorkspace]) mkdirSync(fsPath);
+  for (const fsPath of [data, eventDir, codexHome, workspace, otherWorkspace]) mkdirSync(fsPath);
   const env = {
     CODEX_ORCHESTRATOR_DATA_DIR: data,
     PLUGIN_DATA: data,
+    CODEX_ORCHESTRATOR_EVENT_DIR: eventDir,
     CODEX_HOME: codexHome,
     CODEX_APP_SERVER_CMD: process.execPath,
     CODEX_APP_SERVER_ARGS: JSON.stringify([mock]),
@@ -163,7 +166,7 @@ function openFixture(root, label) {
   }
 
   return {
-    data, env, workspace, otherWorkspace, start, dir, withAppClient,
+    data, eventDir, env, workspace, otherWorkspace, start, dir, withAppClient,
     state: () => JSON.parse(readText(path.join(data, "state.json")) || "{}"),
     hook: (stage, payload) => runHookRaw(stage, payload, env),
     async stop(mcp) {
@@ -226,6 +229,25 @@ function seedLegacyState(f, conversations) {
 
 function wireReplies(client, id) {
   return client.trace().filter((row) => row.direction === "in" && row.message.id === id && !row.message.method);
+}
+
+function runWaitJob(args, env = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [waitJobScript, ...args], {
+      env: { ...process.env, ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk.toString("utf8"); });
+    child.stderr.on("data", (chunk) => { stderr += chunk.toString("utf8"); });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      let body;
+      try { body = JSON.parse(stdout); } catch { body = stdout; }
+      resolve({ code, body, stdout, stderr });
+    });
+  });
 }
 
 function startResult(client, index = 0, method = "turn/start") {
@@ -374,6 +396,85 @@ const tests = {
       const settled = await session(c, "wait", { job_id: jobId(active), timeout_sec: 1 });
       assert.equal(settled.status, "completed");
       assert.equal(settled.finalMessage, "RECOVERED");
+    }],
+    ["async-submit-and-event-wakeup-without-polling", async (f) => {
+      const c = f.start("async-wakeup", { faults: { "turn/start": "hold" } });
+      const dispatched = await turn(c, f, "ASYNC_ZERO_POLL", { async: true, timeout_sec: 60 });
+      assert.equal(dispatched.status, "running");
+      assert.equal(dispatched.effectiveTimeoutSec, 0);
+      assert.ok(dispatched.eventSeq >= 1);
+      assert.ok(dispatched.eventFile?.endsWith(`${dispatched.job_id}.json`));
+      assert.ok(dispatched.waitCommand?.includes("--after-seq"));
+
+      const waitInteraction = runWaitJob([
+        "--job", dispatched.job_id,
+        "--conversation", identity,
+        "--after-seq", String(dispatched.eventSeq),
+        "--event-dir", f.eventDir,
+      ]);
+      await delay(50);
+      await c.sendControl({ action: "question", ...activeIds(dispatched), label: "async_choice", requestId: 95 });
+      const woken1 = await waitInteraction;
+      assert.equal(woken1.code, 0, woken1.stderr);
+      assert.equal(woken1.body.status, "awaiting_interaction");
+      assert.equal(woken1.body.interaction.payload.questions[0].id, "async_choice");
+
+      const replied = await c.mcp.callTool("codex_reply", {
+        conversation_id: identity,
+        interaction_id: woken1.body.interaction.interactionId,
+        response: { answers: { async_choice: "方案 A" } },
+        async: true,
+      });
+      assert.equal(replied.status, "running");
+      assert.ok(replied.eventSeq > dispatched.eventSeq);
+
+      const waitTerminal = runWaitJob([
+        "--job", dispatched.job_id,
+        "--conversation", identity,
+        "--after-seq", String(replied.eventSeq),
+        "--event-dir", f.eventDir,
+      ]);
+      await delay(50);
+      await finish(c, dispatched, { text: "ASYNC_DONE" });
+      const woken2 = await waitTerminal;
+      assert.equal(woken2.code, 0, woken2.stderr);
+      assert.equal(woken2.body.status, "completed");
+      assert.equal(woken2.body.finalMessage, "ASYNC_DONE");
+
+      const saved = await resultFor(c, dispatched.job_id);
+      assert.equal(saved.status, "completed");
+      assert.equal(saved.finalMessage, "ASYNC_DONE");
+      assert.equal(saved.waitCommand, undefined);
+      assert.equal(saved.eventFile, undefined);
+      assert.equal(saved.eventSeq, undefined);
+    }],
+    ["wait-job-already-terminal-and-owner-exit", async (f) => {
+      const c = f.start("async-edge", { faults: { "turn/start": ["normal", "hold"] } });
+      const quick = await turn(c, f, "QUICK_DONE");
+      assert.equal(quick.status, "completed");
+      const immediate = await runWaitJob([
+        "--job", quick.job_id,
+        "--conversation", identity,
+        "--after-seq", "999",
+        "--event-dir", f.eventDir,
+      ]);
+      assert.equal(immediate.code, 0, immediate.stderr);
+      assert.equal(immediate.body.status, "completed");
+      assert.equal(immediate.body.finalMessage, "QUICK_DONE");
+
+      const held = await turn(c, f, "CRASH_OWNER", { async: true });
+      assert.equal(held.status, "running");
+      const waiting = runWaitJob([
+        "--job", held.job_id,
+        "--conversation", identity,
+        "--after-seq", String(held.eventSeq),
+        "--event-dir", f.eventDir,
+      ]);
+      await delay(50);
+      await f.stop(c.mcp);
+      const crashed = await waiting;
+      assert.equal(crashed.code, 1);
+      assert.equal(crashed.body.code, "DISPATCH_UNKNOWN");
     }],
   ],
   F02: [

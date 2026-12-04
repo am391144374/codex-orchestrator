@@ -4,6 +4,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { CodexAppServerClient } from "./app-server-client.js";
 import { OrchestratorError } from "./app-server-transport.js";
+import { pruneOldJobEvents } from "./job-events.js";
 import { answerableInteractions, canonicalWorkspace, isApprovalPolicy, isRecord, isSandboxMode, ownValue, pruneDeadPendingInteractions, getConfigPath, getOrCreateConversation, getStatePath, isCodexEnabled, loadConfig, saveConfig, } from "./config.js";
 const serverClient = new CodexAppServerClient();
 const TOOLS = [
@@ -35,6 +36,11 @@ const TOOLS = [
                     type: "number",
                     description: "Wait timeout for this slice before returning status=running (default: 60s, hard-capped at 90s to stay safely under host MCP 3m timeout).",
                 },
+                async: {
+                    type: "boolean",
+                    default: false,
+                    description: "If true, return immediately after dispatch with job_id and waitCommand so the caller can run waitCommand in a background shell for zero-polling event wakeup.",
+                },
             },
             required: ["conversation_id", "prompt"],
         },
@@ -60,6 +66,11 @@ const TOOLS = [
                     type: "number",
                     description: "Wait slice timeout in seconds (default 60s, hard-capped at 90s).",
                 },
+                async: {
+                    type: "boolean",
+                    default: false,
+                    description: "If true, return immediately after dispatch with job_id and waitCommand so the caller can run waitCommand in a background shell for zero-polling event wakeup.",
+                },
             },
             required: ["conversation_id", "target_type"],
         },
@@ -78,6 +89,11 @@ const TOOLS = [
                 timeout_sec: {
                     type: "number",
                     description: "Wait slice timeout in seconds (default 60s, hard-capped at 90s).",
+                },
+                async: {
+                    type: "boolean",
+                    default: false,
+                    description: "If true, return immediately after sending the reply with job_id and waitCommand so the caller can run waitCommand in a background shell for zero-polling event wakeup.",
                 },
             },
             required: ["conversation_id", "interaction_id", "response"],
@@ -234,7 +250,10 @@ export async function handleToolCall(name, args, client = serverClient) {
         const role = optionalString(args, "role")?.trim() ?? "dev";
         const cwd = optionalString(args, "cwd")?.trim();
         const timeoutSec = typeof args.timeout_sec === "number" ? args.timeout_sec : undefined;
-        return client.runTurn({ conversationId: conversationId, role, prompt, cwd, timeoutSec, requestId: optionalString(args, "request_id") });
+        return client.runTurn({
+            conversationId: conversationId, role, prompt, cwd, timeoutSec,
+            async: args.async === true, requestId: optionalString(args, "request_id"),
+        });
     }
     if (name === "codex_review") {
         const targetType = requiredString(args, "target_type");
@@ -247,6 +266,7 @@ export async function handleToolCall(name, args, client = serverClient) {
             instructions: optionalString(args, "instructions"),
             cwd: optionalString(args, "cwd")?.trim(),
             timeoutSec: typeof args.timeout_sec === "number" ? args.timeout_sec : undefined,
+            async: args.async === true,
         });
     }
     if (name === "codex_reply") {
@@ -257,6 +277,7 @@ export async function handleToolCall(name, args, client = serverClient) {
             interactionId,
             response: args.response,
             timeoutSec,
+            async: args.async === true,
         });
     }
     if (name === "codex_result") {
@@ -548,6 +569,7 @@ async function handleRpcMessage(msg) {
     }
 }
 export function startMcpServer() {
+    pruneOldJobEvents();
     void serverClient.store.mutate(pruneDeadPendingInteractions, (removed) => removed > 0).catch((error) => {
         process.stderr.write("[codex-orchestrator] Could not prune stale interactions: " + String(error) + "\n");
     });

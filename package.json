@@ -3,6 +3,9 @@
   "version": "0.1.1",
   "private": true,
   "type": "module",
+  "bin": {
+    "codex-orchestrator-wait": "./dist/wait-job.js"
+  },
   "description": "Antigravity plugin bridging unified orchestration with persistent Codex app-server threads, role-based models, and interaction gating.",
   "scripts": {
     "generate-protocol": "node -e \"import('node:fs').then(fs => fs.rmSync('src/protocol', { recursive: true, force: true }))\" && codex app-server generate-ts --out src/protocol --experimental",

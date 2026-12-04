@@ -17,7 +17,8 @@
     "src/config.ts",
     "src/app-server-client.ts",
     "src/mcp-server.ts",
-    "src/hook-guard.ts"
+    "src/hook-guard.ts",
+    "src/wait-job.ts"
   ],
   "exclude": [
     "node_modules",

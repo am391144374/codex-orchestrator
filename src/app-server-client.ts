@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { AppServerTransport, OrchestratorError, validProtocolId, validRpcId, type RpcId, type ServerMessage } from "./app-server-transport.js";
 import {
@@ -9,6 +10,7 @@ import {
   type RoleSlot, type SandboxMode, type TokenUsageSnapshot,
 } from "./config.js";
 import { isPathWithinRoot, resolvePathWithMissingTail, samePath } from "./filesystem-path.js";
+import { buildWaitCommand, eventFilePath, publishJobEvent, resolveEventDir, type JobEventState } from "./job-events.js";
 import { JobStore, jobs, payloadHash, reserved, storageError, storedError, type BindingChange, type BindingOutcome, type BindingReconciliation, type BindingResolution, type SteerRequest, type StoredJob } from "./job-store.js";
 import type { CommandExecutionRequestApprovalParams } from "./protocol/v2/CommandExecutionRequestApprovalParams.js";
 import type { ErrorNotification } from "./protocol/v2/ErrorNotification.js";
@@ -64,6 +66,9 @@ export interface TurnExecutionResult {
   effectiveTimeoutSec?: number;
   interaction?: PendingInteractionSummary;
   recentProgress?: string[];
+  eventSeq?: number;
+  eventFile?: string;
+  waitCommand?: string;
   error?: unknown;
 }
 
@@ -166,10 +171,12 @@ interface Submission {
   role: string;
   cwd?: string;
   timeoutSec?: number;
+  async?: boolean;
   requestId?: string;
 }
 
 const PRE_WAIT_MS = 45_000;
+const WAIT_JOB_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "wait-job.js");
 const MAX_EARLY_BYTES = 1024 * 1024;
 const MAX_OUTPUT_CHARS = 120_000;
 const MAX_RESOLUTION_TOMBSTONES = 1024;
@@ -428,7 +435,56 @@ export class CodexAppServerClient {
   private bindingRecoveries = new Map<string, BindingRecovery>();
   private bindingCalls = new Map<string, { payloadHash: string; work: Promise<RoleSlot> }>();
   private resolvedRequests = new Set<string>();
+  private eventSeqs = new Map<string, number>();
   private unsupportedSteerGeneration?: number;
+
+  private emitJobEvent(
+    job: Pick<StoredJob, "jobId" | "conversationId" | "role">,
+    state: JobEventState,
+    payload?: { result?: TurnExecutionResult; error?: ReturnType<OrchestratorError["describe"]> },
+  ): number {
+    const seq = (this.eventSeqs.get(job.jobId) ?? 0) + 1;
+    if (state === "terminal" || state === "error") this.eventSeqs.delete(job.jobId);
+    else this.eventSeqs.set(job.jobId, seq);
+    try {
+      publishJobEvent({
+        version: 1,
+        seq,
+        jobId: job.jobId,
+        conversationId: job.conversationId,
+        role: job.role,
+        ownerPid: this.store.owner.pid,
+        ownerInstanceId: this.store.owner.instanceId,
+        updatedAt: new Date().toISOString(),
+        state,
+        ...payload,
+      });
+    } catch (error) {
+      process.stderr.write("[codex-orchestrator] Failed to publish job event: " + String(error) + "\n");
+    }
+    return seq;
+  }
+
+  private withWaitHandle(view: TurnExecutionResult, jobId: string, conversationId: string): TurnExecutionResult {
+    const eventSeq = this.eventSeqs.get(jobId) ?? 0;
+    return {
+      ...view,
+      eventSeq,
+      eventFile: eventFilePath(jobId),
+      waitCommand: buildWaitCommand({
+        scriptPath: WAIT_JOB_SCRIPT,
+        jobId,
+        conversationId,
+        afterSeq: eventSeq,
+        eventDir: resolveEventDir(),
+      }),
+    };
+  }
+
+  private readyInteractionFor(tracker: TurnTracker): PendingServerInteraction | undefined {
+    if (tracker.cancelling) return undefined;
+    return [...this.interactions.values()].find((entry) => entry.tracker === tracker && entry.ready && !entry.claim);
+  }
 
   private async ensureStarted(deadline = performance.now() + PRE_WAIT_MS): Promise<AppServerTransport> {
     if (this.stopping) throw new OrchestratorError("TRANSPORT_LOST", "MCP server is shutting down", true);
@@ -704,6 +760,7 @@ export class CodexAppServerClient {
     }, Boolean).then(() => {
       tracker.storageFailure = undefined;
       this.trackers.delete(tracker.job.jobId);
+      this.emitJobEvent(tracker.job, "terminal", { result });
     }).catch((error) => {
       tracker.storageFailure = storageError(error, tracker.job.jobId);
     }).finally(() => {
@@ -882,7 +939,21 @@ export class CodexAppServerClient {
       conversation.updatedAt = new Date().toISOString();
       return true;
     }, Boolean).then(() => {
-      if (live() && projection.show) entry.ready = true;
+      if (live() && projection.show) {
+        entry.ready = true;
+        this.emitJobEvent(tracker.job, "awaiting_interaction", {
+          result: {
+            ...resultView(tracker.job, tracker.slot, tracker),
+            status: "awaiting_interaction",
+            interaction: summary,
+            recentProgress: tracker.progress.slice(),
+          },
+        });
+      } else if (!projection.show && !tracker.sealed && !this.readyInteractionFor(tracker)) {
+        this.emitJobEvent(tracker.job, tracker.cancelling ? "cancelling" : "running", {
+          result: resultView(tracker.job, tracker.slot, tracker),
+        });
+      }
       if (this.projections.get(entry) === projection) this.projections.delete(entry);
     }).catch((error) => {
       if (!current()) return;
@@ -1009,7 +1080,7 @@ export class CodexAppServerClient {
       this.dispatches.add(dispatch);
       try { await dispatch; } finally { this.dispatches.delete(dispatch); }
     }
-    return this.waitForJob(job.jobId, input.timeoutSec);
+    return this.waitForJob(job.jobId, input.timeoutSec, input.async === true);
   }
 
   private async startJob(job: StoredJob, role: RoleConfig, payload: string | ReviewTarget, deadline: number): Promise<void> {
@@ -1076,6 +1147,7 @@ export class CodexAppServerClient {
     }, Boolean).then(() => {
       if (this.jobFailures.get(job.jobId) === settlement) this.jobFailures.delete(job.jobId);
       if (lostTracker && this.trackers.get(job.jobId) === lostTracker) this.trackers.delete(job.jobId);
+      this.emitJobEvent(job, "error", { error: error.describe() });
     }).catch((failure) => {
       throw new OrchestratorError("STORAGE_UNAVAILABLE", (failure as Error).message, true, error.requires_reconcile, job.jobId);
     }).finally(() => {
@@ -1292,6 +1364,14 @@ export class CodexAppServerClient {
         }
       }
       if (terminal(turn.status)) this.acceptTerminal(tracker, turn);
+      else if (!tracker.sealed) {
+        const pendingInteraction = this.readyInteractionFor(tracker);
+        if (!pendingInteraction) {
+          this.emitJobEvent(confirmed, "running", {
+            result: { ...resultView(confirmed, slot, tracker), recentProgress: tracker.progress.slice() },
+          });
+        }
+      }
     } catch (error) {
       if (tracker && !tracker.sealed) {
         // Replay failures must fence the route as rigorously as malformed live frames.
@@ -1410,8 +1490,8 @@ export class CodexAppServerClient {
     }
   }
 
-  private async waitForJob(id: string, timeoutSec?: number): Promise<TurnExecutionResult> {
-    const effectiveTimeoutSec = clampTurnTimeoutSec(timeoutSec, loadConfig().defaultTurnTimeoutSec);
+  private async waitForJob(id: string, timeoutSec?: number, asyncMode = false): Promise<TurnExecutionResult> {
+    const effectiveTimeoutSec = asyncMode ? 0 : clampTurnTimeoutSec(timeoutSec, loadConfig().defaultTurnTimeoutSec);
     const deadline = performance.now() + effectiveTimeoutSec * 1000;
     let retriedSettlement = false;
     await this.recoverJob(id);
@@ -1431,11 +1511,12 @@ export class CodexAppServerClient {
       }
       const remaining = deadline - performance.now();
       if (tracker && !tracker.sealed) {
-        const pending = !tracker.cancelling && [...this.interactions.values()].find((entry) =>
-          entry.tracker === tracker && entry.ready && !entry.claim);
+        const pending = this.readyInteractionFor(tracker);
         if (pending || remaining <= 0) {
           const view = { ...resultView(tracker.job, tracker.slot, tracker), effectiveTimeoutSec, recentProgress: tracker.progress.slice() };
-          return pending ? { ...view, status: "awaiting_interaction", interaction: pending.summary } : view;
+          return pending
+            ? { ...view, status: "awaiting_interaction", interaction: pending.summary }
+            : this.withWaitHandle(view, id, view.conversationId);
         }
       } else {
         const state = this.store.read();
@@ -1447,7 +1528,8 @@ export class CodexAppServerClient {
         if (remaining <= 0) {
           this.syncSnapshot(job.jobId);
           const slot = ownValue(ownValue(state.conversations, job.conversationId)?.roles, job.role);
-          return { ...resultView(job, sameThreadId(slot?.threadId, job.threadId) ? slot : undefined), effectiveTimeoutSec };
+          const view = { ...resultView(job, sameThreadId(slot?.threadId, job.threadId) ? slot : undefined), effectiveTimeoutSec };
+          return this.withWaitHandle(view, id, view.conversationId);
         }
       }
       if (tracker) {
@@ -1471,7 +1553,7 @@ export class CodexAppServerClient {
     return isProcessAlive(job.owner.pid);
   }
 
-  async replyInteraction(input: { conversationId: string; interactionId: string; response: unknown; timeoutSec?: number }): Promise<TurnExecutionResult> {
+  async replyInteraction(input: { conversationId: string; interactionId: string; response: unknown; timeoutSec?: number; async?: boolean }): Promise<TurnExecutionResult> {
     await this.flushRecovery(input.conversationId);
     const match = [...this.interactions].find(([, entry]) => entry.summary.interactionId === input.interactionId);
     const stale = () => new OrchestratorError("STALE_INTERACTION", "No answerable interaction for this conversation");
@@ -1509,7 +1591,12 @@ export class CodexAppServerClient {
         this.wakeWaiters(tracker);
       }
     }
-    return this.waitForJob(tracker.job.jobId, input.timeoutSec);
+    if (!tracker.sealed && !this.readyInteractionFor(tracker)) {
+      this.emitJobEvent(tracker.job, tracker.cancelling ? "cancelling" : "running", {
+        result: { ...resultView(tracker.job, tracker.slot, tracker), recentProgress: tracker.progress.slice() },
+      });
+    }
+    return this.waitForJob(tracker.job.jobId, input.timeoutSec, input.async === true);
   }
 
   async waitOrInterrupt(input: { conversationId: string; role?: string; jobId?: string; action: "wait" | "interrupt"; timeoutSec?: number }): Promise<TurnExecutionResult> {
