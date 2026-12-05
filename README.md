@@ -1,6 +1,6 @@
 # Codex Orchestrator 0.1.1
 
-Antigravity delegates analysis, implementation, and review to persistent Codex App Server threads. Dev and Review retain separate bindings. The default Dev permissions are unchanged, and Review uses its dedicated read-only role.
+Antigravity acts as the quota-conscious Tech Lead and acceptance gate (scoping, task contracts, direct Markdown doc edits, and lightweight diff/evidence checks) while offloading codebase/external research, code implementation, and deep review to persistent Codex App Server threads. Workspace code edits route through Codex `dev` (Markdown `.md`/`.mdx`/`.markdown` files may be edited directly by Antigravity), and `review` uses its dedicated read-only role.
 
 ## Use the MCP tools
 

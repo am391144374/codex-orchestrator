@@ -2322,7 +2322,7 @@ const tests = [
     const caseAlias = path.join(f.workspace, "Empty");
     fs.mkdirSync(empty);
     f.removeFaults.push(replaceFs("statSync", (original) => (name, ...options) => original(name === caseAlias ? empty : name, ...options)));
-    const target = path.join(empty, "output", "draft.md");
+    const target = path.join(empty, "output", "draft.ts");
     const root = path.join(empty, "OUTPUT");
     const evaluate = (artifactDirectoryPath) => evaluateHook("pre-tool-use", {
       conversationId, workspacePaths: [f.workspace], artifactDirectoryPath,

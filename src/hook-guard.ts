@@ -42,6 +42,14 @@ const SCOPED_CODEX_TOOLS = new Set([
 
 const CODEX_TOOLS = new Set([...SCOPED_CODEX_TOOLS, "codex_models", "codex_config"]);
 const CODEX_SERVERS = new Set(["codex-orchestrator", "codex-orchestrator_codex-orchestrator"]);
+const MARKDOWN_EXTENSIONS = new Set([".md", ".mdx", ".markdown"]);
+
+function isMarkdownDocWrite(rawTarget: string, resolvedTarget: string): boolean {
+  return (
+    MARKDOWN_EXTENSIONS.has(path.extname(rawTarget).toLowerCase()) &&
+    MARKDOWN_EXTENSIONS.has(path.extname(resolvedTarget).toLowerCase())
+  );
+}
 
 function storageDenial(error: unknown): Record<string, unknown> {
   const detail = error instanceof Error ? error.message : String(error);
@@ -152,9 +160,12 @@ export function evaluateHook(stage: string, input: HookPayload): Record<string, 
   }
   if (isWrite && inWorkspace) {
     try {
-      if (isSafeNonCodeWritePath(resolvedTarget, input, resolveDataDir())) return {};
+      if (isSafeNonCodeWritePath(resolvedTarget, input, resolveDataDir()) || isMarkdownDocWrite(target, resolvedTarget)) return {};
       if (isCodexEnabled(conversationId, workspacePaths, cwd, config, state)) {
-        return { decision: "deny", reason: "Codex delegation is enabled. Submit workspace edits through codex_turn." };
+        return {
+          decision: "deny",
+          reason: "Codex delegation is enabled. Submit workspace code edits through codex_turn (Markdown docs may be edited directly).",
+        };
       }
     } catch {
       return { decision: "deny", reason: "Cannot verify the write path for Codex workspace protection." };

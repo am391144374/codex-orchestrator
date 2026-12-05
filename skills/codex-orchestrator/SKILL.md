@@ -1,16 +1,16 @@
 ---
 name: codex-orchestrator
-description: Delegate implementation and review through persistent, role-isolated Codex App Server threads while Antigravity handles planning, decisions, and user interaction.
+description: Antigravity acts as quota-conscious Tech Lead & Acceptance Gate (scoping, task contracts, direct Markdown docs, and diff/evidence verification) while offloading codebase research, external doc/web research, code implementation, and deep review to persistent Codex App Server threads.
 ---
 
 # Codex Orchestrator Workflow
 
 Use the current Antigravity conversation ID explicitly in every scoped tool call. The host Hook can inject or correct it when the host provides it. If the ID is unavailable, obtain it from the host before making the call.
 
-1. Enable delegation with `codex_session(conversation_id=..., action="enable", cwd=...)`. The workspace stays bound to this conversation.
-2. Ask Dev to analyze the task incrementally. Describe any write limits in the prompt and keep the approved role permissions. Summarize the plan for the user and obtain confirmation for non-trivial implementation.
-3. Submit approved implementation with `codex_turn(conversation_id=..., role="dev", request_id=..., context_files=[...], prompt=...)`. Keep the Dev thread warm by sending concise follow-ups.
-4. Use `codex_review(conversation_id=..., request_id=..., target_type="uncommittedChanges")` for independent review. The Review thread has a separate role binding. Read `reviewText` and report any `reviewEvidenceGap` before treating the review as evidence.
+1. **Scope & align first (AGY)**: Enable delegation with `codex_session(conversation_id=..., action="enable", cwd=...)`. Clarify ambiguous requirements, user preferences (including OpenViking memory constraints), and acceptance criteria with the user before dispatching — do not blindly forward raw prompts.
+2. **Offload heavy research & coding to Codex (protect AGY quota)**: AGY quota is more scarce than Codex quota. Delegate codebase exploration, external doc/web research, multi-file code implementation, and test debugging to Codex `dev` via `codex_turn(conversation_id=..., role="dev", request_id=..., context_files=[...], prompt=...)`. Write crisp, bounded contracts (goal, explicit scope & non-goals, `context_files`, verification commands, and a request for a concise structured summary). Markdown docs (`.md`/`.mdx`/`.markdown`) in the workspace may be edited directly by AGY without a Codex round-trip.
+3. **Independent lightweight acceptance gate (AGY)**: When Codex completes, do not blindly parrot its report. Check `git diff --stat` (and spot-check critical hunks only if needed) to verify scope discipline, user constraints, and build/test evidence; send targeted corrective follow-ups if anything is off-spec before reporting to the user.
+4. **Second-opinion review (`codex_review`)**: Use `codex_review(conversation_id=..., request_id=..., target_type="uncommittedChanges")` on non-trivial changes. Read `reviewText`, filter false positives, synthesize actionable findings for the user, and report any `reviewEvidenceGap` before treating the review as evidence.
 
 ## Keep Coordinator Thin & Protect Prompt Cache
 

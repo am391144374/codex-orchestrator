@@ -229,7 +229,7 @@ async function runSuite1Hooks() {
     await mcp.close();
     mcp = undefined;
 
-    // 3. Enabled: workspace write_file & edit_file denied
+    // 3. Enabled: workspace write_file & edit_file denied for code, allowed for Markdown docs (and symlink .md -> .ts denied)
     for (const toolName of ["write_file", "edit_file"]) {
       const denied = await runHook(
         "pre-tool-use",
@@ -241,10 +241,39 @@ async function runSuite1Hooks() {
         env
       );
       assert.equal(denied.decision, "deny", `${toolName} should be denied`);
+      const mdAllowed = await runHookRaw(
+        "pre-tool-use",
+        {
+          conversationId: "conv-1",
+          workspacePaths: [workspace],
+          toolCall: { name: toolName, args: { Path: path.join(workspace, toolName === "write_file" ? "README.md" : "docs/design.mdx") } },
+        },
+        env
+      );
+      assert.equal(mdAllowed.rawStdout, "", `${toolName} on Markdown doc should be allowed`);
+    }
+    mkdirSync(path.join(workspace, "docs"), { recursive: true });
+    mkdirSync(path.join(workspace, "src"), { recursive: true });
+    writeFileSync(path.join(workspace, "src", "a.ts"), "export {};\n");
+    try {
+      symlinkSync("../src/a.ts", path.join(workspace, "docs", "sneaky.md"), "file");
+      const symlinkDenied = await runHook(
+        "pre-tool-use",
+        {
+          conversationId: "conv-1",
+          workspacePaths: [workspace],
+          toolCall: { name: "write_file", args: { Path: path.join(workspace, "docs", "sneaky.md") } },
+        },
+        env
+      );
+      assert.equal(symlinkDenied.decision, "deny", "Symlink from .md to .ts must stay denied");
+    } catch (error) {
+      if (process.platform !== "win32" || error.code !== "EPERM") throw error;
+      console.log("  SKIP Hook markdown-to-code symlink guard (EPERM)");
     }
     const upperWorkspace = path.join(fixture, "WORKSPACE");
     if (sameFileIdentity(workspace, upperWorkspace)) {
-      mkdirSync(path.join(workspace, "src"));
+      mkdirSync(path.join(workspace, "src"), { recursive: true });
       const denied = await runHook("pre-tool-use", {
         conversationId: "conv-1", workspacePaths: [workspace],
         toolCall: { name: "write_file", args: { Path: path.join(upperWorkspace, "SRC", "new.ts") } },
