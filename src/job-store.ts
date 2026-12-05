@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { TurnExecutionResult } from "./app-server-client.js";
 import { OrchestratorError } from "./app-server-transport.js";
 import { isProcessAlive, loadConfig, loadState, resolveDataDir, saveState, syncDirectory, type OrchestratorState, type RoleSlot } from "./config.js";
+import type { ContractRef, JobPurpose } from "./convergence.js";
 
 type StoredFailure = Omit<ReturnType<OrchestratorError["describe"]>, "job_id"> & { job_id?: string };
 export interface SteerRequest {
@@ -34,6 +35,10 @@ export interface StoredJob {
   generation?: number;
   threadId?: string;
   turnId?: string;
+  contractRef?: ContractRef;
+  reviewFingerprint?: string;
+  purpose?: JobPurpose;
+  acceptedFindingIds?: string[];
   result?: TurnExecutionResult;
   failure?: StoredFailure;
   steer?: Record<string, SteerRequest>;

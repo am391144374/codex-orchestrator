@@ -6,8 +6,10 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { OrchestratorError } from "./app-server-transport.js";
+import { validContractRef, validJobPurpose, validManagedMap, type ConversationManagedState } from "./convergence.js";
 import { isPathWithinRoot } from "./filesystem-path.js";
 import type { JobSnapshot } from "./job-store.js";
+import { DEFAULT_EXPERIMENTAL_CONFIG, type ExperimentalConfig } from "./model-router.js";
 
 export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
 export type ApprovalPolicy = "untrusted" | "on-request" | "never";
@@ -27,6 +29,7 @@ export interface OrchestratorConfig {
   autoApproveNonHighRisk: boolean;
   roles: Record<string, RoleConfig>;
   highRiskCommandPatterns: string[];
+  experimental?: ExperimentalConfig;
 }
 
 export interface TokenUsageSnapshot {
@@ -69,7 +72,8 @@ export interface PendingInteractionSummary {
     | "file_approval"
     | "permissions_approval"
     | "user_input"
-    | "elicitation";
+    | "elicitation"
+    | "dynamic_handoff";
   summary: string;
   payload: unknown;
   ownerPid?: number;
@@ -91,6 +95,7 @@ export interface ConversationState {
 export interface OrchestratorState {
   conversations: Record<string, ConversationState>;
   jobs?: JobSnapshot;
+  managed?: Record<string, ConversationManagedState>;
 }
 
 export const MAX_TURN_SLICE_TIMEOUT_SEC = 90;
@@ -119,6 +124,12 @@ export const DEFAULT_CONFIG: OrchestratorConfig = {
       sandbox: "read-only",
       approvalPolicy: "never",
     },
+    research: {
+      model: "gpt-6.2-sol",
+      reasoningEffort: "high",
+      sandbox: "read-only",
+      approvalPolicy: "never",
+    },
   },
   highRiskCommandPatterns: [
     "\\brm\\s+-[a-zA-Z]*r[a-zA-Z]*f\\b.*(\\s(/|~|\\$HOME|\\.)/?\\s*$|\\s/\\*)",
@@ -129,6 +140,7 @@ export const DEFAULT_CONFIG: OrchestratorConfig = {
     "\\bmkfs(\\.[a-z0-9]+)?\\b",
     "\\bdd\\s+if=",
   ],
+  experimental: structuredClone(DEFAULT_EXPERIMENTAL_CONFIG),
 };
 
 export function resolveDataDir(ensureExists = false): string {
@@ -196,6 +208,7 @@ function buildDefaultConfig(): OrchestratorConfig {
     roles: structuredClone(DEFAULT_CONFIG.roles),
     enabledWorkspaces: [...DEFAULT_CONFIG.enabledWorkspaces],
     highRiskCommandPatterns: [...DEFAULT_CONFIG.highRiskCommandPatterns],
+    experimental: structuredClone(DEFAULT_EXPERIMENTAL_CONFIG),
   };
 }
 
@@ -312,16 +325,45 @@ export function loadConfig(): OrchestratorConfig {
   if (raw.roles !== undefined && (!isRecord(raw.roles) || !Object.values(raw.roles).every(validRole))) {
     invalidFile(filePath, "roles");
   }
+  if (raw.experimental !== undefined) {
+    if (!isRecord(raw.experimental)) invalidFile(filePath, "experimental");
+    for (const flag of ["dynamicToolsHandoff", "adaptiveModelRouting"]) {
+      if (raw.experimental[flag] !== undefined && typeof raw.experimental[flag] !== "boolean") {
+        invalidFile(filePath, "experimental." + flag);
+      }
+    }
+    if (raw.experimental.routingTiers !== undefined) {
+      if (!isRecord(raw.experimental.routingTiers)) invalidFile(filePath, "experimental.routingTiers");
+      for (const [tier, entry] of Object.entries(raw.experimental.routingTiers)) {
+        if (!oneOf(tier, ["simple", "normal", "complex"]) || !isRecord(entry)) {
+          invalidFile(filePath, "experimental.routingTiers." + tier);
+        }
+        if (entry.model !== undefined && !nonempty(entry.model)) invalidFile(filePath, "experimental.routingTiers." + tier + ".model");
+        if (entry.reasoningEffort !== undefined && entry.reasoningEffort !== null && !nonempty(entry.reasoningEffort)) {
+          invalidFile(filePath, "experimental.routingTiers." + tier + ".reasoningEffort");
+        }
+      }
+    }
+  }
   const saved = raw as Partial<OrchestratorConfig>;
   const roles = { ...defaults.roles, ...saved.roles };
   for (const role of Object.values(roles)) {
     if (role.reasoningEffort === "") role.reasoningEffort = null;
   }
+  const experimental = {
+    ...DEFAULT_EXPERIMENTAL_CONFIG,
+    ...saved.experimental,
+    routingTiers: {
+      ...DEFAULT_EXPERIMENTAL_CONFIG.routingTiers,
+      ...saved.experimental?.routingTiers,
+    },
+  };
   return {
     ...defaults,
     ...saved,
     codexBin: process.env.CODEX_BIN || saved.codexBin || defaults.codexBin,
     roles,
+    experimental,
   };
 }
 
@@ -334,7 +376,7 @@ function validInteraction(value: unknown): boolean {
   return isRecord(value) && nonempty(value.interactionId) && nonempty(value.threadId) &&
     typeof value.turnId === "string" && nonempty(value.role) && typeof value.summary === "string" &&
     typeof value.createdAt === "string" &&
-    oneOf(value.kind, ["command_approval", "file_approval", "permissions_approval", "user_input", "elicitation"]) &&
+    oneOf(value.kind, ["command_approval", "file_approval", "permissions_approval", "user_input", "elicitation", "dynamic_handoff"]) &&
     (value.ownerPid === undefined || positiveInteger(value.ownerPid)) &&
     (value.ownerInstanceId === undefined || nonempty(value.ownerInstanceId)) &&
     (value.generation === undefined || positiveInteger(value.generation)) &&
@@ -442,6 +484,10 @@ function validJob(id: string, value: unknown): boolean {
   if (value.threadId !== undefined && !nonempty(value.threadId)) return false;
   if (value.turnId !== undefined && !nonempty(value.turnId)) return false;
   if (value.generation !== undefined && !positiveInteger(value.generation)) return false;
+  if (value.contractRef !== undefined && !validContractRef(value.contractRef)) return false;
+  if (value.reviewFingerprint !== undefined && (typeof value.reviewFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(value.reviewFingerprint))) return false;
+  if (value.purpose !== undefined && !validJobPurpose(value.purpose)) return false;
+  if (value.acceptedFindingIds !== undefined && (!Array.isArray(value.acceptedFindingIds) || !value.acceptedFindingIds.every(nonempty))) return false;
   if (oneOf(value.phase, ["running", "cancelling", "terminal"]) &&
       (!nonempty(value.threadId) || !nonempty(value.turnId) || !positiveInteger(value.generation))) return false;
   if (value.failure !== undefined && !validFailure(value.failure)) return false;
@@ -479,6 +525,9 @@ export function loadState(): OrchestratorState {
     if (section.bindingOutcomes !== undefined && !validBindingOutcomes(section.bindingOutcomes, bindingRequests)) {
       invalidFile(filePath, "binding outcomes");
     }
+  }
+  if (raw.managed !== undefined && !validManagedMap(raw.managed)) {
+    invalidFile(filePath, "managed");
   }
   const state = raw as unknown as OrchestratorState;
   if (state.jobs) state.jobs.bindingOutcomes ??= {};

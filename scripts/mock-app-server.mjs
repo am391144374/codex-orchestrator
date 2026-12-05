@@ -176,7 +176,7 @@ function startTurn({ id, method, params }, mode) {
     if (review) {
       const items = [
         { type: "enteredReviewMode", id: "review-entered", review: "uncommitted changes" },
-        { type: "exitedReviewMode", id: "review-exited", review: "NATIVE_REVIEW_OUTPUT" },
+        { type: "exitedReviewMode", id: "review-exited", review: options.reviewText ?? "NATIVE_REVIEW_OUTPUT" },
       ];
       send(itemEvent(turn, items[0], "item/started"));
       const output = mode === "noReviewOutput" ? items.slice(0, 1) : items;
@@ -195,7 +195,9 @@ function startTurn({ id, method, params }, mode) {
     } else if (turn.text.includes("TRIGGER_SLOW_TURN")) {
       setTimeout(() => send(...complete(turn, { text: "SLOW_TURN_DONE", usage: [1500, 1200, 60] })), 1500);
     } else {
-      send(...complete(turn));
+      send(...complete(turn, { items: options.commandEvidence ? [{
+        type: "commandExecution", id: turn.turnId + "-cmd", command: options.commandEvidence, exitCode: 0, status: "completed",
+      }] : [] }));
     }
   }, 25);
 }

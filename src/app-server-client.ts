@@ -9,9 +9,15 @@ import {
   type ConversationState, type OrchestratorState, type PendingInteractionSummary, type RoleConfig,
   type RoleSlot, type SandboxMode, type TokenUsageSnapshot,
 } from "./config.js";
+import { assertManagedSubmission, contractKey, observeBudgetAndScope, validateDevReport, type BudgetObservation, type ContractRef, type JobPurpose, type ReportValidation } from "./convergence.js";
+import { buildDynamicToolsForRole, normalizeDynamicToolResponse } from "./dynamic-handoff.js";
 import { isPathWithinRoot, resolvePathWithMissingTail, samePath } from "./filesystem-path.js";
 import { buildWaitCommand, compactTurnResult, eventFilePath, publishJobEvent, resolveEventDir, type JobEventState } from "./job-events.js";
 import { JobStore, jobs, payloadHash, reserved, storageError, storedError, type BindingChange, type BindingOutcome, type BindingReconciliation, type BindingResolution, type SteerRequest, type StoredJob } from "./job-store.js";
+import { workspaceEvidenceFingerprint } from "./workspace-scope.js";
+import { resolveTurnRouting } from "./model-router.js";
+import { recordTaskJobDispatch, recordTaskJobSettlement, type TaskRiskTier } from "./task-manager.js";
+import type { DynamicToolCallParams } from "./protocol/v2/DynamicToolCallParams.js";
 import type { CommandExecutionRequestApprovalParams } from "./protocol/v2/CommandExecutionRequestApprovalParams.js";
 import type { ErrorNotification } from "./protocol/v2/ErrorNotification.js";
 import type { FileChangeRequestApprovalParams } from "./protocol/v2/FileChangeRequestApprovalParams.js";
@@ -41,7 +47,7 @@ import type { TurnSteerParams } from "./protocol/v2/TurnSteerParams.js";
 import type { TurnSteerResponse } from "./protocol/v2/TurnSteerResponse.js";
 
 type TerminalStatus = "completed" | "failed" | "interrupted";
-type CommandSummary = { command: string; exitCode: number | null; status: string };
+type CommandSummary = { command: string; exitCode: number | null; status: string; evidenceFingerprint?: string };
 type FileSummary = { path: string; kind: unknown };
 
 export interface TurnExecutionResult {
@@ -56,6 +62,7 @@ export interface TurnExecutionResult {
   finalMessage: string;
   reviewText?: string;
   reviewEvidenceGap?: string;
+  evidenceFingerprint?: string;
   fileChanges: FileSummary[];
   fileChangesTotal: number;
   commandsRun: CommandSummary[];
@@ -71,6 +78,10 @@ export interface TurnExecutionResult {
   waitCommand?: string;
   outputTruncated?: boolean;
   fullOutputPath?: string;
+  contractRef?: ContractRef;
+  purpose?: JobPurpose;
+  reportValidation?: ReportValidation;
+  budgetObservation?: BudgetObservation;
   error?: unknown;
 }
 
@@ -175,6 +186,10 @@ interface Submission {
   timeoutSec?: number;
   async?: boolean;
   requestId?: string;
+  contractRef?: ContractRef;
+  purpose?: JobPurpose;
+  acceptedFindingIds?: string[];
+  riskTier?: TaskRiskTier;
 }
 
 const PRE_WAIT_MS = 45_000;
@@ -647,7 +662,7 @@ export class CodexAppServerClient {
         break;
       }
       case "item/completed":
-        this.recordItem(tracker, (message.params as { item?: ThreadItem }).item);
+        this.recordItem(tracker, (message.params as { item?: ThreadItem }).item, true);
         break;
       case "thread/tokenUsage/updated": {
         const notification = message.params as ThreadTokenUsageUpdatedNotification;
@@ -672,7 +687,7 @@ export class CodexAppServerClient {
     }
   }
 
-  private recordItem(tracker: TurnTracker, item: ThreadItem | undefined): void {
+  private recordItem(tracker: TurnTracker, item: ThreadItem | undefined, observedLive = false): void {
     if (!item || !validProtocolId(item.id)) return;
     if (item.type === "exitedReviewMode" && tracker.job.kind === "review" &&
         typeof item.review === "string" && item.review.trim()) {
@@ -688,12 +703,16 @@ export class CodexAppServerClient {
         for (const ch of item.changes ?? []) tracker.files.set(ch.path, { path: ch.path, kind: ch.kind });
         this.progress(tracker, "fileChange (" + (item.changes?.length ?? 0) + " files)");
         break;
-      case "commandExecution":
+      case "commandExecution": {
         tracker.commandsTotal++;
-        tracker.commands.push({ command: item.command.slice(0, 4000), exitCode: item.exitCode ?? null, status: item.status });
+        const evidenceFingerprint = tracker.job.contractRef && observedLive && item.status === "completed" && item.exitCode === 0 && item.command.length <= 4000
+          ? workspaceEvidenceFingerprint(tracker.job.canonicalCwd) : undefined;
+        tracker.commands.push({ command: item.command.slice(0, 4000), exitCode: item.exitCode ?? null, status: item.status,
+          ...(evidenceFingerprint && { evidenceFingerprint }) });
         if (tracker.commands.length > 15) tracker.commands.shift();
         this.progress(tracker, "cmd[" + item.status + "]: " + item.command);
         break;
+      }
       case "collabAgentToolCall":
         this.progress(tracker, "collaboration " + item.tool + " (" + item.status + ")");
         break;
@@ -724,6 +743,8 @@ export class CodexAppServerClient {
     };
     if (tracker.job.kind === "review" && turn.status === "completed" && !result.reviewText) {
       result.reviewEvidenceGap = "The review completed without an exitedReviewMode review result";
+    } else if (tracker.job.kind === "review" && (result.reviewText?.length ?? 0) >= MAX_OUTPUT_CHARS) {
+      result.reviewEvidenceGap = "The review result exceeded the capture limit";
     }
     tracker.terminalResult = result;
     void this.settleTerminal(tracker, result);
@@ -744,6 +765,32 @@ export class CodexAppServerClient {
       if (!["starting", "running", "cancelling"].includes(job.phase)) throw new Error("Job phase changed before terminal settlement");
       job.turnId = tracker.turnId;
       job.phase = "terminal";
+      if (job.contractRef) {
+        const managed = ownValue(state.managed, job.conversationId);
+        const contract = managed ? ownValue(managed.contracts, contractKey(job.contractRef.task_id, job.contractRef.version)) : undefined;
+        result.contractRef = job.contractRef;
+        if (job.purpose) result.purpose = job.purpose;
+        const fingerprint = workspaceEvidenceFingerprint(job.canonicalCwd);
+        if (fingerprint && (job.kind !== "review" || job.reviewFingerprint === fingerprint)) {
+          result.evidenceFingerprint = fingerprint;
+        } else if (job.kind === "review" && result.status === "completed") {
+          result.reviewEvidenceGap ??= "Review workspace changed or could not be fully captured";
+        }
+        result.reportValidation = validateDevReport(result, job, contract);
+        if (job.kind === "turn") {
+          const budget = observeBudgetAndScope(result, job, contract, managed);
+          result.budgetObservation = budget.observation;
+          if (managed && managed.activeTaskId === job.contractRef.task_id && managed.activeVersion === job.contractRef.version) {
+            managed.sameFailureStreak = budget.nextStreak;
+            managed.lastFailureSignature = budget.nextSignature;
+            managed.updatedAt = new Date().toISOString();
+          }
+        }
+        if (managed && managed.activeTaskId === job.contractRef.task_id && managed.activeVersion === job.contractRef.version) {
+          recordTaskJobSettlement(managed, job.contractRef.task_id, job.jobId, job.purpose,
+            result.reportValidation?.status === "valid" ? result.reportValidation.outcome : undefined);
+        }
+      }
       job.result = result;
       this.cleanProjection(state, job);
       const conversation = ownValue(state.conversations, job.conversationId);
@@ -873,6 +920,15 @@ export class CodexAppServerClient {
       case "mcpServer/elicitation/request":
         park("elicitation", "MCP elicitation from " + (params as McpServerElicitationRequestParams).serverName, params);
         break;
+      case "item/tool/call": {
+        if (!approvalConfig()?.experimental?.dynamicToolsHandoff) {
+          this.rejectRequest(tracker.transport, id);
+          break;
+        }
+        const info = params as DynamicToolCallParams;
+        park("dynamic_handoff", `Dynamic tool handoff: ${info.tool} (callId=${info.callId})`, info);
+        break;
+      }
       default:
         this.rejectRequest(tracker.transport, id);
     }
@@ -1030,7 +1086,13 @@ export class CodexAppServerClient {
       throw new OrchestratorError("INVALID_ARGUMENT", "request_id must be a nonblank ID without surrounding whitespace");
     }
     const deadline = performance.now() + PRE_WAIT_MS;
-    const hash = payloadHash([kind, input.role, input.cwd ?? null, payload]);
+    const hasManagedFields = input.contractRef !== undefined || input.purpose !== undefined || input.acceptedFindingIds !== undefined;
+    const requestFields = [kind, input.role, input.cwd ?? null, payload];
+    const managedFields = hasManagedFields
+      ? [input.contractRef ?? null, input.purpose ?? null, input.acceptedFindingIds ?? null]
+      : [];
+    const hash = payloadHash([...requestFields, ...managedFields,
+      ...(input.riskTier === undefined ? [] : [{ riskTier: input.riskTier }])]);
     await this.flushBindings();
     for (const failure of this.jobFailures.values()) {
       await this.persistJobFailure(failure).catch((error) => {
@@ -1060,6 +1122,18 @@ export class CodexAppServerClient {
       const slot = ownValue(conv.roles, input.role);
       if (slot) this.assertThreadUnbound(state, input.conversationId, input.role, slot.threadId);
       const cwd = checkWorkspace(input.cwd || slot?.cwd || conv.cwd || process.cwd(), conv, slot);
+      const effectiveSandbox = slot?.sandbox ?? role.sandbox;
+      assertManagedSubmission(state, {
+        conversationId: input.conversationId,
+        role: input.role,
+        roleConfig: role,
+        effectiveSandbox,
+        kind,
+        canonicalCwd: cwd,
+        contractRef: input.contractRef,
+        purpose: input.purpose,
+        acceptedFindingIds: input.acceptedFindingIds,
+      });
       this.assertNoBindingChange(state, input.conversationId, input.role, slot ? [slot.threadId] : []);
       const writeCapable = (slot?.sandbox ?? role.sandbox) !== "read-only";
       const writableCwds = writeCapable ? mergeWorkspaces([cwd], slot?.writableCwds) : undefined;
@@ -1072,36 +1146,46 @@ export class CodexAppServerClient {
       if (conversationOwner) throw busy(conversationOwner, "CONVERSATION_BUSY");
       if (writableCwds) this.assertWritableWorkspaceIdle(state, writableCwds);
       conv.cwd ||= cwd;
+      const managed = ownValue(state.managed, input.conversationId);
+      const activeTask = input.contractRef ? ownValue(managed?.tasks, input.contractRef.task_id) : undefined;
+      const effectiveRiskTier = input.riskTier ?? activeTask?.riskTier;
+      const routing = resolveTurnRouting(role, effectiveRiskTier, config.experimental);
       const record: StoredJob = {
         jobId: existing ? existing.jobId : newJobId, attemptId, conversationId: input.conversationId, role: input.role,
         canonicalCwd: cwd, writableCwds, writeCapable, kind, owner: this.store.owner, requestId: input.requestId,
         payloadHash: hash, createdAt: new Date().toISOString(), phase: "preparing", threadId: slot?.threadId,
+        ...(input.contractRef && { contractRef: input.contractRef }),
+        ...(input.purpose && { purpose: input.purpose }),
+        ...(input.acceptedFindingIds && { acceptedFindingIds: input.acceptedFindingIds }),
         acceptedSeq: 1 + entries.reduce((max, entry) => Math.max(max, entry.acceptedSeq ?? 0), 0),
       };
       reservation = record;
       (state.jobs ??= { version: 1, entries: {} }).entries[record.jobId] = record;
-      return { job: record, role };
+      if (input.contractRef) {
+        recordTaskJobDispatch(managed, input.contractRef.task_id, record.jobId, input.purpose);
+      }
+      return { job: record, role: routing.roleConfig, effortOverride: routing.effortOverride };
     }, (result) => !!result.role).catch((error) => {
       if (!reservation || !(error instanceof OrchestratorError) || error.code !== "STORAGE_UNAVAILABLE") throw error;
       const failure = new OrchestratorError(error.code, error.message, true, false, reservation.jobId);
       this.jobFailures.set(reservation.jobId, { job: reservation, error: failure, reservationOnly: true });
       throw failure;
     });
-    const { job, role } = await this.trackWrite(claim);
+    const { job, role, effortOverride } = await this.trackWrite(claim);
     if (role) {
-      const dispatch = this.startJob(job, role, payload, deadline);
+      const dispatch = this.startJob(job, role, payload, deadline, effortOverride);
       this.dispatches.add(dispatch);
       try { await dispatch; } finally { this.dispatches.delete(dispatch); }
     }
     return this.waitForJob(job.jobId, input.timeoutSec, input.async === true);
   }
 
-  private async startJob(job: StoredJob, role: RoleConfig, payload: string | ReviewTarget, deadline: number): Promise<void> {
+  private async startJob(job: StoredJob, role: RoleConfig, payload: string | ReviewTarget, deadline: number, effortOverride?: string | null): Promise<void> {
     const attempt: DispatchAttempt = {};
     try {
       const transport = await this.ensureStarted(deadline);
       const slot = await this.prepareThread(job, role, transport, deadline, attempt);
-      await this.dispatch(job, slot, payload, transport, deadline, attempt);
+      await this.dispatch(job, slot, payload, transport, deadline, attempt, effortOverride);
     } catch (error) {
       const failure = error instanceof OrchestratorError ? error :
         new OrchestratorError("PROTOCOL_ERROR", String(error), false, true, job.jobId);
@@ -1219,9 +1303,11 @@ export class CodexAppServerClient {
     }
     // Fresh creation reserves the requested workspace so independent fresh starts can proceed in parallel.
     // Its returned lifecycle and any additional roots are checked before publishing or starting a turn.
+    const dynamicTools = buildDynamicToolsForRole(job.role, loadConfig().experimental);
     const params: ThreadStartParams = {
       cwd: job.canonicalCwd, model: config.model, sandbox: config.sandbox, approvalPolicy: config.approvalPolicy,
       ephemeral: false, config: config.reasoningEffort ? { model_reasoning_effort: config.reasoningEffort } : undefined,
+      ...(dynamicTools ? { dynamicTools } : {}),
     };
     const response = await transport.request<ThreadStartResponse>("thread/start", params, {
       deadline, mutation: true, jobId: job.jobId, aroundWrite: this.guardWrite((state) => this.assertJobBindingAvailable(state, job)),
@@ -1279,11 +1365,15 @@ export class CodexAppServerClient {
   }
 
   private async dispatch(job: StoredJob, slot: RoleSlot, payload: string | ReviewTarget,
-    transport: AppServerTransport, deadline: number, attempt: DispatchAttempt): Promise<void> {
+    transport: AppServerTransport, deadline: number, attempt: DispatchAttempt, effortOverride?: string | null): Promise<void> {
     const published = await this.store.mutate((state) => {
       const current = this.currentAttempt(state, job);
       if (!current || current.phase !== "preparing") throw this.dispatchUnknown(job.jobId, "Job changed before dispatch");
       const binding = this.publishThreadBinding(state, current, slot);
+      if (current.contractRef && typeof payload !== "string" && payload.type === "custom") {
+        this.assertWritableWorkspaceIdle(state, [current.canonicalCwd], current.jobId);
+        current.reviewFingerprint = workspaceEvidenceFingerprint(current.canonicalCwd);
+      }
       current.phase = "starting";
       delete current.workspaceScopeUnresolved;
       current.generation = transport.generation;
@@ -1307,12 +1397,19 @@ export class CodexAppServerClient {
           const current = this.currentAttempt(state, job);
           if (!current || current.phase !== "starting") throw new OrchestratorError("THREAD_BUSY", "Job changed before the frame could be written");
           this.assertJobBindingAvailable(state, current, slot.threadId);
+          if (current.contractRef) {
+            assertManagedSubmission(state, { ...current, roleConfig: slot, effectiveSandbox: slot.sandbox });
+            if (current.reviewFingerprint && current.reviewFingerprint !== workspaceEvidenceFingerprint(current.canonicalCwd)) {
+              throw new OrchestratorError("EVIDENCE_REQUIRED", "Review workspace changed before dispatch");
+            }
+          }
         }) };
       try {
         if (typeof payload === "string") {
+          const effectiveEffort = effortOverride !== undefined ? (effortOverride ?? undefined) : (slot.reasoningEffort ?? undefined);
           const params: TurnStartParams = {
             threadId: slot.threadId, input: [{ type: "text", text: payload, text_elements: [] }],
-            effort: slot.reasoningEffort ?? undefined,
+            effort: effectiveEffort,
           };
           response = await transport.request<TurnStartResponse>("turn/start", params, options);
         } else {
@@ -1447,6 +1544,9 @@ export class CodexAppServerClient {
         granted[key] = value;
       }
       return { permissions: granted, scope: raw.scope, ...(raw.strictAutoReview !== undefined && { strictAutoReview: raw.strictAutoReview }) };
+    }
+    if (kind === "dynamic_handoff") {
+      return normalizeDynamicToolResponse(raw);
     }
     const hint = 'kind=elicitation; expected="accept"|"decline"|"cancel" or { action, content?, _meta? }';
     const action = isRecord(raw) ? raw.action : raw;
@@ -1858,7 +1958,7 @@ export class CodexAppServerClient {
     }, { deferReleaseError: true });
   }
 
-  private assertWritableWorkspaceIdle(state: OrchestratorState, cwds: readonly string[], exceptJobId?: string, exceptOpId?: string): void {
+  assertWritableWorkspaceIdle(state: OrchestratorState, cwds: readonly string[], exceptJobId?: string, exceptOpId?: string): void {
     const owner = Object.values(jobs(state)).find((entry) => entry.jobId !== exceptJobId && reserved(entry) &&
       (entry.workspaceScopeUnresolved || (entry.writeCapable && workspacesOverlap([entry.canonicalCwd, ...(entry.writableCwds ?? [])], cwds))));
     if (owner) throw busy(owner, "WORKSPACE_BUSY");

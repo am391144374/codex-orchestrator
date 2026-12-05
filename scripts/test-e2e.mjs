@@ -1294,6 +1294,12 @@ async function main() {
     testLiveFixtureHelpers();
     const { runStorageRecoveryTests } = await import("./test-storage-recovery.mjs");
     await runStorageRecoveryTests();
+    const { runConvergenceRuleTests } = await import("./test-convergence-rules.mjs");
+    runConvergenceRuleTests();
+    const { runStageBTests } = await import("./test-stage-b.mjs");
+    await runStageBTests(McpClient);
+    const { runStageCTests } = await import("./test-stage-c.mjs");
+    await runStageCTests(McpClient);
   } else {
     try {
       validateLiveOptIn(Boolean(values["allow-live"]));

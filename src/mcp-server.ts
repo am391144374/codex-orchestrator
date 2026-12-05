@@ -4,7 +4,35 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { CodexAppServerClient } from "./app-server-client.js";
 import { OrchestratorError } from "./app-server-transport.js";
+import { callToolViaBroker } from "./broker-client.js";
+import { resolveBrokerSocketPath } from "./broker.js";
+import {
+  adjudicationKey,
+  canonicalContractHash,
+  contractKey,
+  findAdjudication,
+  getOrCreateManagedState,
+  parseAcceptedFindingIds,
+  parseContractRef,
+  parseJobPurpose,
+  validateAdjudicationInput,
+  validateDevReport,
+  type ContractRecord,
+} from "./convergence.js";
+import { jobs } from "./job-store.js";
 import { pruneOldJobEvents } from "./job-events.js";
+import { DEFAULT_EXPERIMENTAL_CONFIG, type RoutingTierOverride } from "./model-router.js";
+import {
+  listTasksSummary,
+  parseRiskTier,
+  parseTaskPhase,
+  switchActiveTask,
+  syncTaskOnSetContract,
+  transitionTaskPhase,
+  VALID_RISK_TIERS,
+  type TaskRiskTier,
+} from "./task-manager.js";
+import { captureWorkspaceSnapshot, checkWorkspaceDiff } from "./workspace-scope.js";
 import {
   answerableInteractions,
   type ApprovalPolicy,
@@ -68,6 +96,32 @@ const TOOLS = [
           description:
             "If true, return immediately after dispatch with job_id and waitCommand so the caller can run waitCommand in a background shell for zero-polling event wakeup.",
         },
+        contract_ref: {
+          type: "object",
+          description:
+            "Optional managed contract reference { task_id, version, content_hash }. Required when managed mode is enabled for this conversation.",
+          properties: {
+            task_id: { type: "string" },
+            version: { type: "integer" },
+            content_hash: { type: "string" },
+          },
+          required: ["task_id", "version", "content_hash"],
+        },
+        purpose: {
+          type: "string",
+          enum: ["research", "implement", "fix", "review"],
+          description: "Optional execution purpose for managed tracking and gate validation.",
+        },
+        accepted_finding_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Required when purpose='fix' in managed mode; every ID must be adjudicated ACCEPT.",
+        },
+        risk_tier: {
+          type: "string",
+          enum: ["simple", "normal", "complex"],
+          description: "Optional risk tier for adaptive model/effort routing when experimental.adaptiveModelRouting is enabled.",
+        },
       },
       required: ["conversation_id", "prompt"],
     },
@@ -99,6 +153,22 @@ const TOOLS = [
           default: false,
           description:
             "If true, return immediately after dispatch with job_id and waitCommand so the caller can run waitCommand in a background shell for zero-polling event wakeup.",
+        },
+        contract_ref: {
+          type: "object",
+          description:
+            "Optional managed contract reference { task_id, version, content_hash }. Required when managed mode is enabled for this conversation.",
+          properties: {
+            task_id: { type: "string" },
+            version: { type: "integer" },
+            content_hash: { type: "string" },
+          },
+          required: ["task_id", "version", "content_hash"],
+        },
+        purpose: {
+          type: "string",
+          enum: ["review"],
+          description: "Optional execution purpose (defaults to 'review' when contract_ref is provided).",
         },
       },
       required: ["conversation_id", "target_type"],
@@ -134,31 +204,73 @@ const TOOLS = [
   {
     name: "codex_session",
     description:
-      "Manage Codex orchestration state for the current conversation: enable/disable Codex mode, inspect bound role threads and cache hit stats, wait/interrupt an in-flight turn, attach an existing local Codex threadId, fork a role thread, or reset a role/all threads.",
+      "Manage Codex orchestration state for the current conversation: enable/disable Codex mode, inspect bound role threads and cache hit stats, wait/interrupt an in-flight turn, attach an existing local Codex threadId, fork a role thread, reset a role/all threads, or manage Stage B contracts, adjudications, and scope verification.",
     inputSchema: {
       type: "object",
       properties: {
         conversation_id: { type: "string" },
         action: {
           type: "string",
-          enum: ["enable", "disable", "status", "wait", "interrupt", "attach", "fork", "reset"],
+          enum: [
+            "enable",
+            "disable",
+            "status",
+            "wait",
+            "interrupt",
+            "attach",
+            "fork",
+            "reset",
+            "set_contract",
+            "adjudicate",
+            "verify_scope",
+            "close_managed",
+            "list_tasks",
+            "switch_task",
+            "update_task",
+          ],
         },
         role: {
           type: "string",
           description: "Target role for wait/interrupt/attach/fork/reset (optional for reset to clear all).",
         },
         confirm_reset: { type: "boolean", description: "Set true after the user confirms the binding reset." },
+        confirm_close: { type: "boolean", description: "Set true to close managed mode when action=close_managed." },
         job_id: { type: "string", description: "Select a job explicitly for wait or interrupt." },
         request_id: { type: "string", description: "Reuse the same ID and arguments to retry a fork or attach." },
         thread_id: {
           type: "string",
           description: "Existing persisted Codex threadId to bind when action=attach.",
         },
-        cwd: { type: "string", description: "Optional workspace path to record on enable/attach." },
+        cwd: { type: "string", description: "Optional workspace path to record on enable/attach/set_contract." },
         timeout_sec: {
           type: "number",
           description: "Wait slice timeout in seconds for action=wait (default 60s, hard-capped at 90s).",
         },
+        task_id: { type: "string", description: "Task identifier for action=set_contract or action=adjudicate." },
+        version: { type: "integer", description: "Immutable positive integer contract version for action=set_contract." },
+        goal: { type: "string", description: "Task goal for action=set_contract." },
+        acceptance: { type: "array", items: { type: "string" }, description: "Acceptance criteria list for action=set_contract." },
+        acceptance_commands: { type: "object", description: "Exact required commands keyed by acceptance criterion." },
+        review_required: { type: "boolean" },
+        expected_scope: { type: "array", items: { type: "string" }, description: "Expected relative paths/prefixes for action=set_contract." },
+        non_goals: { type: "array", items: { type: "string" }, description: "Explicit non-goals/hard constraints for action=set_contract." },
+        supersedes_version: { type: "integer", description: "Prior version superseded by this contract version." },
+        supersedes_note: { type: "string", description: "Delta description of what supersedes the prior version." },
+        refresh_baseline: { type: "boolean", description: "Capture a fresh workspace baseline snapshot on action=set_contract." },
+        findings: {
+          type: "array",
+          description: "Adjudication records for action=adjudicate: [{ finding_id, decision, rationale, severity?, evidence_ref?, source_job_id?, target_fingerprint?, closed? }].",
+          items: { type: "object" },
+        },
+        contract_version: { type: "integer", description: "Optional contract version guard for action=adjudicate (must match active version)." },
+        include_adjudications: { type: "boolean" },
+        target_fingerprint: { type: "string", description: "Workspace fingerprint verified by AGY." },
+        implementation_job_id: { type: "string" },
+        review_job_id: { type: "string" },
+        mark_verified: { type: "boolean", description: "Record current workspace fingerprint as verified on action=verify_scope." },
+        risk_tier: { type: "string", enum: ["simple", "normal", "complex"], description: "Risk tier for set_contract or update_task." },
+        phase: { type: "string", description: "Target task lifecycle phase for action=update_task." },
+        note: { type: "string", description: "Optional transition note for action=update_task." },
       },
       required: ["conversation_id", "action"],
     },
@@ -224,9 +336,10 @@ const TOOLS = [
             "remove_workspace",
             "set_high_risk_patterns",
             "set_auto_approve",
+            "set_experimental",
           ],
         },
-        role: { type: "string", description: "Role name for set_role (e.g. dev, review)." },
+        role: { type: "string", description: "Role name for set_role (e.g. dev, review, research)." },
         model: { type: "string", description: "Model id for set_role." },
         reasoning_effort: { type: "string", description: "Reasoning effort for set_role." },
         sandbox: { type: "string", enum: ["read-only", "workspace-write", "danger-full-access"] },
@@ -235,6 +348,9 @@ const TOOLS = [
         workspace: { type: "string" },
         patterns: { type: "array", items: { type: "string" } },
         auto_approve_non_high_risk: { type: "boolean" },
+        dynamic_tools_handoff: { type: "boolean", description: "Enable experimental dynamicTools mid-turn handoff (default false)." },
+        adaptive_model_routing: { type: "boolean", description: "Enable experimental risk-tier adaptive effort/model routing (default false)." },
+        routing_tiers: { type: "object", description: "Optional per-tier overrides { simple?, normal?, complex?: { model?, reasoningEffort? } }." },
       },
       required: ["action"],
     },
@@ -311,14 +427,24 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
       }
       contextFiles = args.context_files;
     }
+    const contractRef = parseContractRef(args.contract_ref);
+    const purpose = parseJobPurpose(args.purpose);
+    const acceptedFindingIds = parseAcceptedFindingIds(args.accepted_finding_ids);
+    const riskTier = parseRiskTier(args.risk_tier);
     return client.runTurn({
       conversationId: conversationId!, role, prompt, contextFiles, cwd, timeoutSec,
       async: args.async === true, requestId: optionalString(args, "request_id"),
+      contractRef, purpose, acceptedFindingIds, riskTier,
     });
   }
 
   if (name === "codex_review") {
     const targetType = requiredString(args, "target_type");
+    const contractRef = parseContractRef(args.contract_ref);
+    const purpose = parseJobPurpose(args.purpose) ?? (contractRef ? "review" : undefined);
+    if (purpose !== undefined && purpose !== "review") {
+      throw new OrchestratorError("INVALID_ARGUMENT", "codex_review purpose must be 'review'");
+    }
     return client.runReview({
       conversationId: conversationId!,
       targetType,
@@ -329,6 +455,8 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
       cwd: optionalString(args, "cwd")?.trim(),
       timeoutSec: typeof args.timeout_sec === "number" ? args.timeout_sec : undefined,
       async: args.async === true,
+      contractRef,
+      purpose,
     });
   }
 
@@ -401,6 +529,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
           return [roleName, { ...slot, cumulativeCacheHitRatePct: avgHitPct }];
         })
       );
+      const managed = ownValue(state.managed, sessionId);
       return {
         conversationId: sessionId,
         enabled: isCodexEnabled(sessionId, cwd ? [cwd] : [], cwd, config, state),
@@ -409,6 +538,24 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         configuredRoles: config.roles,
         roles: rolesSummary,
         pendingInteractions: answerableInteractions(state, sessionId),
+        ...(managed && {
+          managed: {
+            enabled: managed.enabled,
+            activeContractRef:
+              managed.activeTaskId && managed.activeVersion && managed.activeContentHash
+                ? { task_id: managed.activeTaskId, version: managed.activeVersion, content_hash: managed.activeContentHash }
+                : null,
+            baselineFingerprint: managed.baseline?.fingerprint ?? null,
+            lastVerifiedFingerprint: managed.lastVerifiedFingerprint ?? null,
+            sameFailureStreak: managed.sameFailureStreak ?? 0,
+            contractCount: Object.keys(managed.contracts).length,
+            adjudicationCount: Object.keys(managed.adjudications).length,
+            ...(args.include_adjudications === true && {
+              adjudications: Object.values(managed.adjudications),
+              adjudicationHistory: managed.adjudicationHistory ?? [],
+            }),
+          },
+        }),
         configPath: getConfigPath(),
         statePath: getStatePath(),
       };
@@ -458,6 +605,432 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         }
         conv.updatedAt = new Date().toISOString();
         return { conversationId: sessionId, resetRole: role || "all", roles: conv.roles };
+      });
+    }
+
+    if (action === "set_contract") {
+      const taskId = requiredString(args, "task_id").trim();
+      const version = args.version;
+      if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) {
+        throw new OrchestratorError("INVALID_ARGUMENT", "version must be a positive integer");
+      }
+      const goal = requiredString(args, "goal").trim();
+      const parseList = (key: string, required = false): string[] => {
+        const val = args[key];
+        if (val === undefined) {
+          if (required) throw new OrchestratorError("INVALID_ARGUMENT", `${key} must be a non-empty array of strings`);
+          return [];
+        }
+        if (!Array.isArray(val) || !val.every((entry) => typeof entry === "string" && entry.trim().length > 0)) {
+          throw new OrchestratorError("INVALID_ARGUMENT", `${key} must be an array of non-empty strings`);
+        }
+        if (required && val.length === 0) {
+          throw new OrchestratorError("INVALID_ARGUMENT", `${key} must be non-empty`);
+        }
+        return val.map((entry) => entry.trim());
+      };
+      const acceptance = parseList("acceptance", true);
+      if (new Set(acceptance).size !== acceptance.length) {
+        throw new OrchestratorError("INVALID_ARGUMENT", "Acceptance criteria must be unique");
+      }
+      const acceptanceCommands = args.acceptance_commands;
+      if (acceptanceCommands !== undefined && (!isRecord(acceptanceCommands) || Object.entries(acceptanceCommands).some(
+        ([criterion, command]) => !acceptance.includes(criterion) || typeof command !== "string" || !command.trim()
+      ))) throw new OrchestratorError("INVALID_ARGUMENT", "acceptance_commands must map registered criteria to non-empty commands");
+      const commands = acceptanceCommands as Record<string, string> | undefined;
+      const reviewRequired = args.review_required;
+      if (reviewRequired !== undefined && typeof reviewRequired !== "boolean") {
+        throw new OrchestratorError("INVALID_ARGUMENT", "review_required must be boolean");
+      }
+      const expectedScope = parseList("expected_scope", false);
+      const nonGoals = parseList("non_goals", false);
+      const supersedesVersion =
+        args.supersedes_version !== undefined
+          ? (() => {
+              if (typeof args.supersedes_version !== "number" || !Number.isSafeInteger(args.supersedes_version) || args.supersedes_version < 1) {
+                throw new OrchestratorError("INVALID_ARGUMENT", "supersedes_version must be a positive integer");
+              }
+              return args.supersedes_version;
+            })()
+          : undefined;
+      const supersedesNote = optionalString(args, "supersedes_note")?.trim();
+      const riskTier = parseRiskTier(args.risk_tier);
+      if (reviewRequired === false && riskTier !== "simple") {
+        throw new OrchestratorError("INVALID_ARGUMENT", "Only simple contracts can opt out of independent Review");
+      }
+      const refreshBaseline = args.refresh_baseline === true;
+      const contentHash = canonicalContractHash({
+        taskId,
+        version,
+        supersedesVersion,
+        supersedesNote,
+        goal,
+        acceptance,
+        acceptanceCommands: commands,
+        reviewRequired,
+        expectedScope,
+        nonGoals,
+      });
+
+      let registered = false;
+      return client.store.mutate((st) => {
+        const conv = getOrCreateConversation(st, sessionId);
+        const targetCwd = canonicalWorkspace(cwd || conv.cwd || process.cwd());
+        if (conv.cwd && !samePath(canonicalWorkspace(conv.cwd), targetCwd)) {
+          throw new OrchestratorError("WORKSPACE_MISMATCH", "Contract workspace differs from the conversation workspace");
+        }
+        conv.cwd ||= targetCwd;
+        const managed = getOrCreateManagedState(st, sessionId);
+        const maxExistingVersion = Object.values(managed.contracts)
+          .filter((entry) => entry.taskId === taskId)
+          .reduce((max, entry) => Math.max(max, entry.version), 0);
+        if (version < maxExistingVersion) {
+          throw new OrchestratorError(
+            "STALE_CONTRACT",
+            `Cannot register or reactivate contract ${taskId} v${version}; newer version v${maxExistingVersion} already exists`
+          );
+        }
+        const key = contractKey(taskId, version);
+        const existing = ownValue(managed.contracts, key);
+        if (existing) {
+          if (existing.contentHash !== contentHash || !samePath(existing.canonicalCwd, targetCwd)) {
+            throw new OrchestratorError(
+              "CONTRACT_VERSION_CONFLICT",
+              `Contract ${taskId} v${version} already exists with different content; increment version instead of overwriting`
+            );
+          }
+        } else {
+          if (maxExistingVersion > 0 ? supersedesVersion !== maxExistingVersion || !supersedesNote : supersedesVersion !== undefined) {
+            throw new OrchestratorError("INVALID_ARGUMENT", maxExistingVersion > 0
+              ? `A new version must specify supersedes_version=${maxExistingVersion} and supersedes_note`
+              : "The first contract version cannot supersede an unregistered version");
+          }
+          const record: ContractRecord = {
+            taskId,
+            version,
+            contentHash,
+            ...(supersedesVersion !== undefined && { supersedesVersion }),
+            ...(supersedesNote && { supersedesNote }),
+            goal,
+            acceptance,
+            ...(commands && { acceptanceCommands: commands }),
+            ...(reviewRequired !== undefined && { reviewRequired }),
+            expectedScope,
+            nonGoals,
+            canonicalCwd: targetCwd,
+            createdAt: new Date().toISOString(),
+          };
+          Object.defineProperty(managed.contracts, key, {
+            value: record,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+        const existingTask = ownValue(managed.tasks, taskId);
+        if (existing && existingTask && !refreshBaseline && (managed.enabled || managed.activeTaskId !== taskId)) {
+          const baseline = existingTask.baseline ?? managed.baseline;
+          return {
+            conversationId: sessionId, managedEnabled: managed.enabled,
+            contract_ref: { task_id: taskId, version, content_hash: contentHash },
+            task: { task_id: taskId, phase: existingTask.phase, risk_tier: existingTask.riskTier },
+            baseline: baseline && { ...baseline, preExistingDirtyFiles: Object.keys(baseline.files).sort() },
+          };
+        }
+        client.assertBindingIdle(st, sessionId);
+        client.assertWritableWorkspaceIdle(st, [targetCwd]);
+        if (managed.activeTaskId === taskId && managed.activeVersion !== version) {
+          managed.lastVerifiedFingerprint = undefined;
+          if (existingTask) existingTask.lastVerifiedFingerprint = undefined;
+        }
+        const isNewTask = managed.activeTaskId !== taskId;
+        if (isNewTask || !managed.baseline || refreshBaseline) {
+          managed.baseline = (!refreshBaseline && existingTask?.baseline) || captureWorkspaceSnapshot(targetCwd);
+          managed.lastVerifiedFingerprint = undefined;
+          managed.sameFailureStreak = 0;
+          managed.lastFailureSignature = undefined;
+        }
+        const savedRecord = ownValue(managed.contracts, key)!;
+        const taskRecord = syncTaskOnSetContract(managed, savedRecord, managed.baseline, riskTier);
+        managed.enabled = true;
+        managed.activeTaskId = taskId;
+        managed.activeVersion = version;
+        managed.activeContentHash = contentHash;
+        managed.updatedAt = new Date().toISOString();
+        conv.updatedAt = managed.updatedAt;
+        registered = true;
+        return {
+          conversationId: sessionId,
+          managedEnabled: true,
+          contract_ref: { task_id: taskId, version, content_hash: contentHash },
+          task: { task_id: taskRecord.taskId, phase: taskRecord.phase, risk_tier: taskRecord.riskTier },
+          baseline: {
+            canonicalCwd: managed.baseline.canonicalCwd,
+            isGit: managed.baseline.isGit,
+            head: managed.baseline.head,
+            fingerprint: managed.baseline.fingerprint,
+            preExistingDirtyFiles: Object.keys(managed.baseline.files).sort(),
+          },
+        };
+      }, () => registered);
+    }
+
+    if (action === "adjudicate") {
+      if (!Array.isArray(args.findings) || args.findings.length === 0) {
+        throw new OrchestratorError("INVALID_ARGUMENT", "findings must be a non-empty array");
+      }
+      const parsedFindings = args.findings.map(validateAdjudicationInput);
+      const requestedTaskId = optionalString(args, "task_id")?.trim();
+      const requestedVersion =
+        args.contract_version !== undefined
+          ? (() => {
+              if (typeof args.contract_version !== "number" || !Number.isSafeInteger(args.contract_version) || args.contract_version < 1) {
+                throw new OrchestratorError("INVALID_ARGUMENT", "contract_version must be a positive integer");
+              }
+              return args.contract_version;
+            })()
+          : undefined;
+      return client.store.mutate((st) => {
+        const managed = ownValue(st.managed, sessionId);
+        if (!managed || !managed.activeTaskId || !managed.activeVersion) {
+          throw new OrchestratorError("CONTRACT_NOT_FOUND", "No active managed contract to adjudicate against");
+        }
+        const taskId = requestedTaskId ?? managed.activeTaskId;
+        if (taskId !== managed.activeTaskId) {
+          throw new OrchestratorError("STALE_CONTRACT", `Task ${taskId} is not the active task (${managed.activeTaskId})`);
+        }
+        if (requestedVersion !== undefined && requestedVersion !== managed.activeVersion) {
+          throw new OrchestratorError(
+            "STALE_CONTRACT",
+            `Adjudication contract_version v${requestedVersion} does not match active v${managed.activeVersion}`
+          );
+        }
+        const activeContract = ownValue(managed.contracts, contractKey(taskId, managed.activeVersion));
+        if (!activeContract || !managed.enabled || requestedVersion === undefined) {
+          throw new OrchestratorError("EVIDENCE_REQUIRED", "Adjudication requires the active contract_version");
+        }
+        client.assertBindingIdle(st, sessionId);
+        client.assertWritableWorkspaceIdle(st, [activeContract.canonicalCwd]);
+        const target = captureWorkspaceSnapshot(activeContract.canonicalCwd);
+        if (!target.complete) throw new OrchestratorError("EVIDENCE_REQUIRED", "Workspace snapshot is incomplete");
+        const targetFingerprint = target.fingerprint;
+        const now = new Date().toISOString();
+        for (const item of parsedFindings) {
+          const key = adjudicationKey(taskId, item.findingId);
+          const source = item.sourceJobId ? ownValue(jobs(st), item.sourceJobId) : undefined;
+          if (item.sourceJobId && (!source || source.kind !== "review" || source.conversationId !== sessionId ||
+              source.contractRef?.content_hash !== activeContract.contentHash || source.phase !== "terminal" ||
+              source.result?.status !== "completed" || source.result.reviewEvidenceGap || !source.result.reviewText ||
+              source.result.evidenceFingerprint !== targetFingerprint)) {
+            throw new OrchestratorError("STALE_FINDING_ADJUDICATION", "Source Review does not match the current contract and workspace evidence");
+          }
+          if ((!source && (!item.evidenceRef || !item.targetFingerprint)) ||
+              (item.targetFingerprint && item.targetFingerprint !== targetFingerprint)) {
+            throw new OrchestratorError("EVIDENCE_REQUIRED", "Provide matching Review evidence or the inspected target_fingerprint and evidence_ref");
+          }
+          const previous = findAdjudication(managed, taskId, item.findingId);
+          if (item.closed && (previous?.decision !== "ACCEPT" || previous.taskId !== taskId)) {
+            throw new OrchestratorError("INVALID_FINDING_ADJUDICATION", "Only an existing accepted finding can be closed");
+          }
+          if (previous) {
+            (managed.adjudicationHistory ??= []).push(previous);
+            const legacyKey = taskId + ":" + item.findingId;
+            if (ownValue(managed.adjudications, legacyKey) === previous) delete managed.adjudications[legacyKey];
+          }
+          Object.defineProperty(managed.adjudications, key, {
+            value: {
+              findingId: item.findingId,
+              taskId,
+              contractVersion: managed.activeVersion,
+              ...(item.severity && { severity: item.severity }),
+              decision: item.decision,
+              rationale: item.rationale,
+              ...(item.evidenceRef && { evidenceRef: item.evidenceRef }),
+              ...(item.sourceJobId && { sourceJobId: item.sourceJobId }),
+              targetFingerprint,
+              ...(item.closed && { closed: true }),
+              updatedAt: now,
+            },
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+        managed.updatedAt = now;
+        const taskAdjudications = Object.values(managed.adjudications).filter((entry) => entry.taskId === taskId && entry.contractVersion === managed.activeVersion);
+        return {
+          conversationId: sessionId,
+          task_id: taskId,
+          contract_version: managed.activeVersion,
+          targetFingerprint: targetFingerprint ?? null,
+          accepted: taskAdjudications.filter((e) => e.decision === "ACCEPT").map((e) => e.findingId),
+          rejected: taskAdjudications.filter((e) => e.decision === "REJECT").map((e) => ({ finding_id: e.findingId, rationale: e.rationale })),
+          deferred: taskAdjudications.filter((e) => e.decision === "DEFER").map((e) => ({ finding_id: e.findingId, rationale: e.rationale })),
+          needs_evidence: taskAdjudications.filter((e) => e.decision === "NEEDS_EVIDENCE").map((e) => e.findingId),
+        };
+      });
+    }
+
+    if (action === "verify_scope") {
+      const markVerified = args.mark_verified === true;
+      return client.store.mutate((st) => {
+        const managed = ownValue(st.managed, sessionId);
+        if (!managed || !managed.activeTaskId || !managed.activeVersion || !managed.baseline) {
+          throw new OrchestratorError("CONTRACT_NOT_FOUND", "No active managed contract or workspace baseline found");
+        }
+        const contract = ownValue(managed.contracts, contractKey(managed.activeTaskId, managed.activeVersion));
+        if (!contract) {
+          throw new OrchestratorError("CONTRACT_NOT_FOUND", "Active contract record is missing");
+        }
+        const check = checkWorkspaceDiff(
+          contract.canonicalCwd,
+          managed.baseline,
+          contract.expectedScope,
+          managed.lastVerifiedFingerprint
+        );
+        if (markVerified) {
+          if (!check.complete) throw new OrchestratorError("EVIDENCE_REQUIRED", "Workspace or baseline snapshot is incomplete");
+          client.assertBindingIdle(st, sessionId);
+          client.assertWritableWorkspaceIdle(st, [contract.canonicalCwd]);
+          managed.lastVerifiedFingerprint = check.currentFingerprint;
+          const activeTask = ownValue(managed.tasks, contract.taskId);
+          if (activeTask) activeTask.lastVerifiedFingerprint = check.currentFingerprint;
+          managed.updatedAt = new Date().toISOString();
+          check.evidenceStale = false;
+          check.lastVerifiedFingerprint = check.currentFingerprint;
+        }
+        return {
+          conversationId: sessionId,
+          task_id: contract.taskId,
+          contract_version: contract.version,
+          ...check,
+        };
+      }, () => markVerified);
+    }
+
+    if (action === "close_managed") {
+      if (args.confirm_close !== true) {
+        throw new OrchestratorError("USER_CONFIRMATION_REQUIRED", "close_managed requires confirm_close: true");
+      }
+      return client.store.mutate((st) => {
+        client.assertBindingIdle(st, sessionId);
+        const managed = ownValue(st.managed, sessionId);
+        if (!managed) {
+          return { conversationId: sessionId, managedEnabled: false };
+        }
+        managed.enabled = false;
+        managed.updatedAt = new Date().toISOString();
+        return {
+          conversationId: sessionId,
+          managedEnabled: false,
+          preservedContracts: Object.keys(managed.contracts).length,
+          preservedAdjudications: Object.keys(managed.adjudications).length,
+        };
+      });
+    }
+
+    if (action === "list_tasks") {
+      const managed = ownValue(state.managed, sessionId);
+      return {
+        conversationId: sessionId,
+        managedEnabled: managed?.enabled ?? false,
+        activeTaskId: managed?.activeTaskId ?? null,
+        tasks: listTasksSummary(managed),
+      };
+    }
+
+    if (action === "switch_task") {
+      const taskId = requiredString(args, "task_id").trim();
+      return client.store.mutate((st) => {
+        client.assertBindingIdle(st, sessionId);
+        const managed = ownValue(st.managed, sessionId);
+        if (!managed) throw new OrchestratorError("TASK_NOT_FOUND", "No managed tasks registered in this conversation");
+        const switched = switchActiveTask(managed, taskId);
+        return {
+          conversationId: sessionId,
+          activeTaskId: switched.taskId,
+          contract_ref: {
+            task_id: switched.taskId,
+            version: switched.activeVersion,
+            content_hash: switched.activeContentHash,
+          },
+          phase: switched.phase,
+          risk_tier: switched.riskTier,
+        };
+      });
+    }
+
+    if (action === "update_task") {
+      const requestedTaskId = optionalString(args, "task_id")?.trim();
+      const nextPhase = args.phase !== undefined ? parseTaskPhase(args.phase) : undefined;
+      const nextRiskTier = parseRiskTier(args.risk_tier);
+      const note = optionalString(args, "note")?.trim();
+      if (nextPhase === undefined && nextRiskTier === undefined) {
+        throw new OrchestratorError("INVALID_ARGUMENT", "update_task requires phase and/or risk_tier");
+      }
+      return client.store.mutate((st) => {
+        const managed = ownValue(st.managed, sessionId);
+        const taskId = requestedTaskId ?? managed?.activeTaskId;
+        if (!managed || !taskId) throw new OrchestratorError("TASK_NOT_FOUND", "No active task to update");
+        const task = ownValue(managed.tasks, taskId);
+        if (!task) throw new OrchestratorError("TASK_NOT_FOUND", `Task ${taskId} not found`);
+        if (nextPhase === "completed") {
+          const contract = ownValue(managed.contracts, contractKey(taskId, task.activeVersion));
+          const fingerprint = optionalString(args, "target_fingerprint");
+          const devJobId = optionalString(args, "implementation_job_id");
+          const reviewJobId = optionalString(args, "review_job_id");
+          if (!managed.enabled || managed.activeTaskId !== taskId || managed.activeVersion !== task.activeVersion || !contract || !managed.baseline) {
+            throw new OrchestratorError("STALE_CONTRACT", "Completion requires the active managed contract and its baseline");
+          }
+          client.assertBindingIdle(st, sessionId);
+          client.assertWritableWorkspaceIdle(st, [contract.canonicalCwd]);
+          const scope = checkWorkspaceDiff(contract.canonicalCwd, managed.baseline, contract.expectedScope, managed.lastVerifiedFingerprint);
+          if (!scope.complete || !fingerprint || scope.evidenceStale || scope.currentFingerprint !== fingerprint || scope.unexpectedFiles.length) {
+            throw new OrchestratorError("EVIDENCE_REQUIRED", "Completion requires verified, current, in-scope workspace evidence");
+          }
+          const devJob = devJobId ? ownValue(jobs(st), devJobId) : undefined;
+          if (!devJob || devJob.conversationId !== sessionId || devJob.contractRef?.content_hash !== contract.contentHash ||
+              devJob.kind !== "turn" || devJob.purpose === "research" || devJob.phase !== "terminal" ||
+              devJob.result?.evidenceFingerprint !== fingerprint) {
+            throw new OrchestratorError("EVIDENCE_REQUIRED", "Completion requires a matching Dev Job with current acceptance evidence");
+          }
+          const report = validateDevReport(devJob.result, devJob, contract);
+          if (report.status !== "valid" || report.outcome !== "COMPLETED") {
+            throw new OrchestratorError("EVIDENCE_REQUIRED", "Acceptance checks remain unresolved: " + report.issues.join("; "));
+          }
+          const findings = Object.values(managed.adjudications).filter((item) => item.taskId === taskId);
+          if (findings.some((item) => item.decision === "NEEDS_EVIDENCE" ||
+              (item.decision === "ACCEPT" && (!item.closed || item.contractVersion !== contract.version || item.targetFingerprint !== fingerprint)))) {
+            throw new OrchestratorError("EVIDENCE_REQUIRED", "Unresolved findings require current evidence and adjudication");
+          }
+          if (reviewJobId || task.riskTier !== "simple" || (nextRiskTier && nextRiskTier !== "simple") || contract.reviewRequired !== false) {
+            const review = reviewJobId ? ownValue(jobs(st), reviewJobId) : undefined;
+            if (!review || review.conversationId !== sessionId || review.contractRef?.content_hash !== contract.contentHash ||
+                review.kind !== "review" || review.phase !== "terminal" || review.result?.status !== "completed" ||
+                review.result.reviewEvidenceGap || !review.result.reviewText || review.result.evidenceFingerprint !== fingerprint) {
+              throw new OrchestratorError("EVIDENCE_REQUIRED", "Completion requires a matching, current custom Review Job");
+            }
+            const reviewText = review.result.reviewText;
+            const verdict = reviewText.match(/^## Verdict\s*\n\s*(NO_VERIFIED_BLOCKERS|HAS_BLOCKERS)\s*$/m)?.[1];
+            const ids = [...reviewText.matchAll(/^\s*[-*]\s*\[([^\]]+)\]\s*\[P[01]\]/gm)].map((match) => match[1]);
+            if (!verdict || (verdict === "HAS_BLOCKERS" && ids.length === 0) || ids.some((id) =>
+                !findings.some((item) => item.findingId === id && item.sourceJobId === reviewJobId && item.targetFingerprint === fingerprint))) {
+              throw new OrchestratorError("EVIDENCE_REQUIRED", "Review verdict or finding adjudication is incomplete");
+            }
+          }
+          task.completionEvidence = { fingerprint, implementationJobId: devJob.jobId, ...(reviewJobId && { reviewJobId }) };
+        }
+        if (nextPhase !== undefined) transitionTaskPhase(task, nextPhase, note);
+        if (nextRiskTier !== undefined) task.riskTier = nextRiskTier;
+        managed.updatedAt = task.updatedAt;
+        return {
+          conversationId: sessionId,
+          task_id: task.taskId,
+          phase: task.phase,
+          risk_tier: task.riskTier,
+          phase_history: task.phaseHistory,
+          completion_evidence: task.completionEvidence ?? null,
+        };
       });
     }
 
@@ -558,6 +1131,55 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
       });
     }
 
+    if (action === "set_experimental") {
+      return client.store.locked(() => {
+        client.store.read();
+        const config = loadConfig();
+        const current = config.experimental ?? structuredClone(DEFAULT_EXPERIMENTAL_CONFIG);
+        if (args.dynamic_tools_handoff !== undefined) {
+          if (typeof args.dynamic_tools_handoff !== "boolean") {
+            throw new OrchestratorError("INVALID_ARGUMENT", "dynamic_tools_handoff must be boolean");
+          }
+          current.dynamicToolsHandoff = args.dynamic_tools_handoff;
+        }
+        if (args.adaptive_model_routing !== undefined) {
+          if (typeof args.adaptive_model_routing !== "boolean") {
+            throw new OrchestratorError("INVALID_ARGUMENT", "adaptive_model_routing must be boolean");
+          }
+          current.adaptiveModelRouting = args.adaptive_model_routing;
+        }
+        if (args.routing_tiers !== undefined) {
+          if (!isRecord(args.routing_tiers)) {
+            throw new OrchestratorError("INVALID_ARGUMENT", "routing_tiers must be an object");
+          }
+          const nextTiers: Partial<Record<TaskRiskTier, RoutingTierOverride>> = { ...current.routingTiers };
+          for (const [tier, rawOverride] of Object.entries(args.routing_tiers)) {
+            if (!VALID_RISK_TIERS.includes(tier as TaskRiskTier) || !isRecord(rawOverride)) {
+              throw new OrchestratorError("INVALID_ARGUMENT", `Invalid routing_tiers entry: ${tier}`);
+            }
+            const override: RoutingTierOverride = {};
+            if (rawOverride.model !== undefined) {
+              if (typeof rawOverride.model !== "string" || !rawOverride.model.trim()) {
+                throw new OrchestratorError("INVALID_ARGUMENT", `routing_tiers.${tier}.model must be non-empty string`);
+              }
+              override.model = rawOverride.model.trim();
+            }
+            if (rawOverride.reasoningEffort !== undefined) {
+              if (rawOverride.reasoningEffort !== null && (typeof rawOverride.reasoningEffort !== "string" || !rawOverride.reasoningEffort.trim())) {
+                throw new OrchestratorError("INVALID_ARGUMENT", `routing_tiers.${tier}.reasoningEffort must be string or null`);
+              }
+              override.reasoningEffort = rawOverride.reasoningEffort;
+            }
+            nextTiers[tier as TaskRiskTier] = override;
+          }
+          current.routingTiers = nextTiers;
+        }
+        config.experimental = current;
+        saveConfig(config);
+        return { experimental: config.experimental, configPath: getConfigPath() };
+      });
+    }
+
     throw new Error(`Unsupported config action: ${action}`);
   }
 
@@ -611,6 +1233,19 @@ async function handleRpcMessage(msg: Record<string, unknown>): Promise<void> {
         isRecord(params.arguments) ? params.arguments : {}
       ) as Record<string, unknown>;
       try {
+        const useBroker = Boolean(process.env.CODEX_ORCHESTRATOR_BROKER_SOCKET?.trim()) || process.env.CODEX_ORCHESTRATOR_USE_BROKER === "1";
+        if (useBroker) {
+          const proxied = await callToolViaBroker(resolveBrokerSocketPath(), toolName, toolArgs);
+          writeJsonLine({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify(proxied.body, null, 2) }],
+              isError: proxied.isError,
+            },
+          });
+          return;
+        }
         const result = await handleToolCall(toolName, toolArgs);
         writeJsonLine({
           jsonrpc: "2.0",

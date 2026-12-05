@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "bin": {
-    "codex-orchestrator-wait": "./dist/wait-job.js"
+    "codex-orchestrator-wait": "./dist/wait-job.js",
+    "codex-orchestrator-broker": "./dist/broker.js"
   },
   "description": "Antigravity plugin bridging unified orchestration with persistent Codex app-server threads, role-based models, and interaction gating.",
   "scripts": {

@@ -1,0 +1,214 @@
+#!/usr/bin/env node
+import { randomBytes } from "node:crypto";
+import { chmodSync, linkSync, lstatSync, realpathSync, unlinkSync, type BigIntStats } from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import readline from "node:readline";
+import type { Duplex } from "node:stream";
+import { fileURLToPath } from "node:url";
+import { CodexAppServerClient } from "./app-server-client.js";
+import { OrchestratorError } from "./app-server-transport.js";
+import { isRecord, resolveDataDir } from "./config.js";
+import { pruneOldJobEvents } from "./job-events.js";
+import { handleToolCall } from "./mcp-server.js";
+
+export function resolveBrokerSocketPath(): string {
+  const explicit = process.env.CODEX_ORCHESTRATOR_BROKER_SOCKET?.trim();
+  if (explicit) return explicit;
+  if (process.platform === "win32") {
+    const dataTag = resolveDataDir(true).replace(/[^a-zA-Z0-9_-]/g, "_").slice(-48);
+    return `\\\\.\\pipe\\codex-orchestrator-broker-${dataTag}`;
+  }
+  return path.join(resolveDataDir(true), "broker.sock");
+}
+
+export function attachBrokerStream(
+  stream: Duplex,
+  client: CodexAppServerClient,
+  onShutdown?: () => void
+): () => void {
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  const send = (payload: unknown) => {
+    if (!stream.destroyed && stream.writable) {
+      stream.write(JSON.stringify(payload) + "\n");
+    }
+  };
+
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (!isRecord(parsed)) throw new Error("Invalid broker frame");
+      msg = parsed;
+    } catch {
+      return;
+    }
+
+    const id = msg.id;
+    const method = typeof msg.method === "string" ? msg.method : "";
+    const params = isRecord(msg.params) ? msg.params : {};
+
+    if (method === "ping") {
+      send({ jsonrpc: "2.0", id, result: { ok: true, pid: process.pid } });
+      return;
+    }
+
+    if (method === "broker/shutdown") {
+      send({ jsonrpc: "2.0", id, result: { shuttingDown: true } });
+      onShutdown?.();
+      return;
+    }
+
+    if (method === "tools/call") {
+      const toolName = String(params.name || "");
+      const toolArgs = isRecord(params.arguments) ? params.arguments : {};
+      void handleToolCall(toolName, toolArgs, client)
+        .then((result) => {
+          send({ jsonrpc: "2.0", id, result: { isError: false, body: result } });
+        })
+        .catch((err) => {
+          const body =
+            err instanceof OrchestratorError
+              ? { ...err.describe(), error: err.message }
+              : { error: err instanceof Error ? err.message : String(err) };
+          send({ jsonrpc: "2.0", id, result: { isError: true, body } });
+        });
+      return;
+    }
+
+    send({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown broker method: ${method}` } });
+  });
+
+  const cleanup = () => {
+    rl.close();
+  };
+  stream.on("close", cleanup);
+  stream.on("error", cleanup);
+  return cleanup;
+}
+
+function probeEndpoint(socketPath: string): Promise<"active" | "refused" | "unknown"> {
+  return new Promise((resolve) => {
+    const socket = net.createConnection(socketPath);
+    const finish = (status: "active" | "refused" | "unknown") => {
+      socket.destroy();
+      resolve(status);
+    };
+    socket.setTimeout(500, () => finish("unknown"));
+    socket.once("connect", () => finish("active"));
+    socket.once("error", (error: NodeJS.ErrnoException) => finish(error.code === "ECONNREFUSED" ? "refused" : "unknown"));
+  });
+}
+
+export function sameSocketInode(socketPath: string, expected: BigIntStats | undefined): boolean {
+  if (!expected) return false;
+  try {
+    const current = lstatSync(socketPath, { bigint: true });
+    return current.dev === expected.dev && current.ino === expected.ino;
+  } catch {
+    return false;
+  }
+}
+
+export interface BrokerHandle {
+  socketPath: string;
+  server: net.Server;
+  client: CodexAppServerClient;
+  close(): Promise<void>;
+}
+
+export async function startBrokerServer(socketPath = resolveBrokerSocketPath()): Promise<BrokerHandle> {
+  pruneOldJobEvents();
+  const unix = process.platform !== "win32";
+  if (unix) {
+    let previous: BigIntStats | undefined;
+    try {
+      previous = lstatSync(socketPath, { bigint: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (previous) {
+      const status = previous.isSocket() ? await probeEndpoint(socketPath) : "unknown";
+      if (status !== "refused" || !sameSocketInode(socketPath, previous)) {
+        throw new OrchestratorError(status === "active" ? "BROKER_ALREADY_RUNNING" : "BROKER_ENDPOINT_UNVERIFIED",
+          "Existing Broker endpoint is occupied or could not be verified: " + socketPath);
+      }
+      unlinkSync(socketPath);
+    }
+  }
+
+  const client = new CodexAppServerClient();
+  let closing: Promise<void> | undefined;
+  let socketIdentity: BigIntStats | undefined;
+  // Node removes the listen path on close. Publish a separate link so Node cannot remove a successor's endpoint.
+  const listenPath = unix ? path.join(path.dirname(socketPath), ".b-" + randomBytes(6).toString("hex")) : socketPath;
+  const sockets = new Set<net.Socket>();
+
+  const close = () => closing ??= (async () => {
+    for (const sock of sockets) sock.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await client.shutdown().catch(() => {});
+    if (unix && sameSocketInode(socketPath, socketIdentity)) {
+      try {
+        unlinkSync(socketPath);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+  })();
+
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    attachBrokerStream(socket, client, () => {
+      void close();
+    });
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => sockets.delete(socket));
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(listenPath, () => {
+      server.off("error", reject);
+      try {
+        if (unix) {
+          chmodSync(listenPath, 0o600);
+          socketIdentity = lstatSync(listenPath, { bigint: true });
+          linkSync(listenPath, socketPath);
+        }
+        resolve();
+      } catch (error) {
+        server.close(() => reject(error));
+      }
+    });
+  });
+
+  return { socketPath, server, client, close };
+}
+
+function isDirectRun(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectRun()) {
+  void startBrokerServer()
+    .then((handle) => {
+      const stop = () => {
+        void handle.close().finally(() => process.exit(0));
+      };
+      process.on("SIGINT", stop);
+      process.on("SIGTERM", stop);
+      process.stderr.write(`[codex-orchestrator-broker] listening on ${handle.socketPath}\n`);
+    })
+    .catch((error) => {
+      process.stderr.write(`[codex-orchestrator-broker] failed to start: ${String(error)}\n`);
+      process.exit(1);
+    });
+}

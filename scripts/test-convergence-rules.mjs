@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pluginRoot = path.resolve(__dirname, "..");
+
+function assertIncludesAll(label, text, requiredSnippets) {
+  for (const snippet of requiredSnippets) {
+    assert.ok(
+      text.includes(snippet),
+      `${label} is missing required rule/token: ${JSON.stringify(snippet)}`
+    );
+  }
+}
+
+export function runConvergenceRuleTests() {
+  const agentsPath = path.join(pluginRoot, "rules", "AGENTS.md");
+  const skillPath = path.join(pluginRoot, "skills", "codex-orchestrator", "SKILL.md");
+
+  const agents = readFileSync(agentsPath, "utf8");
+  const skill = readFileSync(skillPath, "utf8");
+
+  // AC-1: Stage A convergence rules in AGENTS.md
+  assertIncludesAll("rules/AGENTS.md", agents, [
+    "Plan Before Delegating",
+    "Bounded Execution",
+    "Evidence Over Speculation",
+    "Decouple Review from Fix",
+    "No Blind Reject",
+    "Strict Stop Condition",
+    "REPLAN_REQUIRED",
+    "SCOPE_CHANGE_REQUIRED",
+    "BLOCKED",
+    "Supersedes",
+    'target_type="custom"',
+    "ACCEPT",
+    "REJECT",
+    "DEFER",
+    "NEEDS_EVIDENCE",
+  ]);
+
+  // AC-2: Existing protocol, safety, idempotency, busy, unknown, wait, steer, reset rules preserved in AGENTS.md
+  assertIncludesAll("rules/AGENTS.md", agents, [
+    "codex-orchestrator",
+    "context_files",
+    "fullOutputPath",
+    "codex_result(full=true)",
+    "conversation_id",
+    "job_id",
+    "request_id",
+    "THREAD_BUSY",
+    "CONVERSATION_BUSY",
+    "WORKSPACE_BUSY",
+    "async: true",
+    "waitCommand",
+    "WaitMsBeforeAsync: 500",
+    "NotificationTimeoutSeconds",
+    "codex_steer",
+    "DISPATCH_UNKNOWN",
+    "Interrupt only on the user's request",
+    "confirm_reset: true",
+  ]);
+
+  // AC-1: Stage A workflow, gates, and 3 templates in SKILL.md
+  assertIncludesAll("skills/codex-orchestrator/SKILL.md", skill, [
+    "Route by Risk",
+    "If the user requires independent Review, run Steps 5 and 6 before delivery",
+    "run Steps 1, 3–7",
+    "Run full **Steps 1–7**",
+    "## Optional Managed Tasks and Routing",
+    "git status --porcelain",
+    "Optional Read-Only Verification",
+    "Supersedes",
+    "COMPLETED | REPLAN_REQUIRED | SCOPE_CHANGE_REQUIRED | BLOCKED",
+    "NOT_RUN",
+    "2 valid fix attempts",
+    ">3 unexpected files",
+    "5 consecutive exploration commands",
+    'target_type="custom"',
+    "Self-Filter Before Reporting Any Blocker",
+    "NO_VERIFIED_BLOCKERS | HAS_BLOCKERS | EVIDENCE_GAP",
+    "No Blind Reject Gate",
+    "NEEDS_EVIDENCE",
+    "Targeted Fix Contract Template",
+    "Never mention `REJECT`ed or `DEFER`red",
+    "Completion Gates & Stop",
+    "reviewEvidenceGap",
+  ]);
+
+  // AC-2: Existing protocol & recovery rules preserved in SKILL.md
+  assertIncludesAll("skills/codex-orchestrator/SKILL.md", skill, [
+    'action="enable"',
+    "IDEMPOTENCY_CONFLICT",
+    "waitCommand",
+    "awaiting_interaction",
+    "codex_reply",
+    "availableDecisions",
+    "THREAD_BUSY",
+    "CONVERSATION_BUSY",
+    "WORKSPACE_BUSY",
+    "codex_steer",
+    "DISPATCH_UNKNOWN",
+    "confirm_reset=true",
+    "codex_models",
+    "codex_config",
+    "fullOutputPath",
+  ]);
+
+  // Ensure deprecated/conflicting Stage 0 guidance is removed
+  assert.ok(
+    !skill.includes('target_type="uncommittedChanges"'),
+    "SKILL.md should default to task-bound custom review rather than uncommittedChanges"
+  );
+  assert.ok(
+    !skill.includes("break large tasks into 1–3 min milestones"),
+    "SKILL.md should not force artificial 1-3 min turn splits"
+  );
+
+  console.log("SUITE 4 (Stage A Convergence Rule & Template Checks): PASS");
+}
+
+if (path.resolve(process.argv[1] || "") === path.resolve(fileURLToPath(import.meta.url))) {
+  runConvergenceRuleTests();
+}
