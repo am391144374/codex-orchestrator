@@ -27,6 +27,8 @@ export function runConvergenceRuleTests() {
     "Plan Before Delegating",
     "Bounded Execution",
     "Evidence Over Speculation",
+    "Human Review of Blocking Findings",
+    "AGY first adjudicates them",
     "Decouple Review from Fix",
     "No Blind Reject",
     "Strict Stop Condition",
@@ -67,6 +69,12 @@ export function runConvergenceRuleTests() {
   assertIncludesAll("skills/codex-orchestrator/SKILL.md", skill, [
     "Route by Risk",
     "If the user requires independent Review, run Steps 5 and 6 before delivery",
+    "Verify Diff, Evidence & Bounded Custom Review",
+    "When independent Review reports blocking findings, finish AGY's adjudication first",
+    "Ask for explicit approval of the adjudication and end the turn in a waiting state",
+    "No blocking findings means no human review at this step",
+    "After the user approves the adjudication, send Dev ONLY",
+    "Human Approval of Blocker Decisions",
     "run Steps 1, 3–7",
     "Run full **Steps 1–7**",
     "## Optional Managed Tasks and Routing",
@@ -107,6 +115,15 @@ export function runConvergenceRuleTests() {
     "codex_config",
     "fullOutputPath",
   ]);
+
+  const verifyStart = skill.indexOf("5. **Verify Diff");
+  const adjudicateStart = skill.indexOf("6. **Adjudicate Findings");
+  const parseVerdict = skill.indexOf("Separate validity from blocking impact", adjudicateStart);
+  const humanReview = skill.indexOf("**Human Review of Blocking Findings**", adjudicateStart);
+  const dispatchFix = skill.indexOf("**Targeted Fix (Information Isolation)**", adjudicateStart);
+  assert.ok(verifyStart >= 0 && verifyStart < adjudicateStart && adjudicateStart < parseVerdict &&
+    parseVerdict < humanReview && humanReview < dispatchFix, "Human review must follow AGY adjudication and precede fix dispatch");
+  assert.doesNotMatch(skill.slice(verifyStart, adjudicateStart), /human approval|human review/i);
 
   // Ensure deprecated/conflicting Stage 0 guidance is removed
   assert.ok(
