@@ -7,7 +7,7 @@ import { AppServerTransport, OrchestratorError, validProtocolId, validRpcId } fr
 import { canonicalWorkspace, clampTurnTimeoutSec, getOrCreateConversation, isHighRiskCommand, isProcessAlive, isRecord, loadConfig, ownValue, } from "./config.js";
 import { assertManagedSubmission, contractKey, observeBudgetAndScope, validateDevReport } from "./convergence.js";
 import { buildDynamicToolsForRole, normalizeDynamicToolResponse } from "./dynamic-handoff.js";
-import { isPathWithinRoot, resolvePathWithMissingTail, samePath } from "./filesystem-path.js";
+import { resolvePathWithMissingTail, samePath } from "./filesystem-path.js";
 import { buildWaitCommand, compactTurnResult, eventFilePath, publishJobEvent, resolveEventDir } from "./job-events.js";
 import { JobStore, jobs, payloadHash, reserved, storageError, storedError } from "./job-store.js";
 import { workspaceEvidenceFingerprint } from "./workspace-scope.js";
@@ -22,7 +22,7 @@ const approvalDecisions = ["accept", "acceptForSession", "decline", "cancel"];
 const threadUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const threadUuidV7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const preExecutionRpcErrors = new Set([-32700, -32600, -32601, -32602]);
-const bindingConflicts = new Set(["THREAD_ALREADY_BOUND", "THREAD_BUSY", "CONVERSATION_BUSY", "WORKSPACE_BUSY", "WORKSPACE_MISMATCH"]);
+const bindingConflicts = new Set(["THREAD_ALREADY_BOUND", "THREAD_BUSY", "CONVERSATION_BUSY", "WORKSPACE_MISMATCH"]);
 function requestKey(generation, threadId, id) {
     return JSON.stringify([generation, threadIdentity(threadId), id]);
 }
@@ -34,9 +34,6 @@ function checkWorkspace(cwd, conversation, slot) {
         }
     }
     return canonical;
-}
-function pathsOverlap(a, b) {
-    return isPathWithinRoot(a, b) || isPathWithinRoot(b, a);
 }
 function threadIdentity(id) {
     return id.trim() === id && threadUuid.test(id) ? id.toLowerCase() : id;
@@ -164,14 +161,6 @@ function threadWorkspaces(response, requestedCwd, requestedSandbox, metadataOnly
 }
 function mergeWorkspaces(...scopes) {
     return [...new Set(scopes.flatMap((scope) => scope ?? []))];
-}
-function workspacesOverlap(a, b) {
-    try {
-        return a.some((cwd) => b.some((other) => pathsOverlap(cwd, other)));
-    }
-    catch {
-        return true;
-    }
 }
 function resumeSettings(slot, cwd) {
     return {
@@ -982,8 +971,6 @@ export class CodexAppServerClient {
             const conversationOwner = active.find((entry) => entry.conversationId === input.conversationId);
             if (conversationOwner)
                 throw busy(conversationOwner, "CONVERSATION_BUSY");
-            if (writableCwds)
-                this.assertWritableWorkspaceIdle(state, writableCwds);
             conv.cwd ||= cwd;
             const managed = ownValue(state.managed, input.conversationId);
             const activeTask = input.contractRef ? ownValue(managed?.tasks, input.contractRef.task_id) : undefined;
@@ -1233,7 +1220,6 @@ export class CodexAppServerClient {
                 throw this.dispatchUnknown(job.jobId, "Job changed before dispatch");
             const binding = this.publishThreadBinding(state, current, slot);
             if (current.contractRef && typeof payload !== "string" && payload.type === "custom") {
-                this.assertWritableWorkspaceIdle(state, [current.canonicalCwd], current.jobId);
                 current.reviewFingerprint = workspaceEvidenceFingerprint(current.canonicalCwd);
             }
             current.phase = "starting";
@@ -1842,26 +1828,12 @@ export class CodexAppServerClient {
         if (changing)
             throw new OrchestratorError("THREAD_BUSY", "A thread binding change is in progress");
     }
-    assertBindingWorkspaceIdle(state, cwds, exceptOpId) {
-        for (const [opId, change] of Object.entries(state.jobs?.bindingChanges ?? {})) {
-            if (opId === exceptOpId)
-                continue;
-            if (change.workspaceScopeUnresolved) {
-                throw new OrchestratorError("WORKSPACE_BUSY", "A fork has an unresolved writable workspace scope", true);
-            }
-            const workspaces = mergeWorkspaces(change.writableCwds, change.writableCwd ? [change.writableCwd] : undefined);
-            if (workspacesOverlap(workspaces, cwds))
-                throw new OrchestratorError("WORKSPACE_BUSY", "A binding change reserves an overlapping writable workspace");
-        }
-    }
     assertJobBindingAvailable(state, job, threadId) {
         this.assertNoBindingChange(state, job.conversationId, job.role, threadId ? [threadId] : []);
         const conversationOwner = Object.values(jobs(state)).find((entry) => entry.jobId !== job.jobId && reserved(entry) && entry.conversationId === job.conversationId);
         if (conversationOwner) {
             throw busy(conversationOwner, conversationOwner.role === job.role ? "THREAD_BUSY" : "CONVERSATION_BUSY");
         }
-        if (job.writeCapable)
-            this.assertWritableWorkspaceIdle(state, mergeWorkspaces([job.canonicalCwd], job.writableCwds), job.jobId);
     }
     guardWrite(check) {
         return (write) => this.store.locked(() => {
@@ -1870,28 +1842,6 @@ export class CodexAppServerClient {
             this.store.syncDir();
             write();
         }, { deferReleaseError: true });
-    }
-    assertWritableWorkspaceIdle(state, cwds, exceptJobId, exceptOpId) {
-        const owner = Object.values(jobs(state)).find((entry) => entry.jobId !== exceptJobId && reserved(entry) &&
-            (entry.workspaceScopeUnresolved || (entry.writeCapable && workspacesOverlap([entry.canonicalCwd, ...(entry.writableCwds ?? [])], cwds))));
-        if (owner)
-            throw busy(owner, "WORKSPACE_BUSY");
-        this.assertBindingWorkspaceIdle(state, cwds, exceptOpId);
-    }
-    assertForkWorkspaceIdle(state, source, exceptOpId) {
-        const active = Object.values(jobs(state)).find((job) => reserved(job) && (job.workspaceScopeUnresolved ||
-            (job.writeCapable && job.phase !== "preparing")));
-        if (active)
-            throw new OrchestratorError("WORKSPACE_BUSY", "Cannot fork with an unknown workspace scope while a writable job may be active", true, false, active.jobId);
-        if (Object.entries(state.jobs?.bindingChanges ?? {}).some(([id, claim]) => id !== exceptOpId &&
-            (claim.workspaceScopeUnresolved || claim.writableCwd || claim.writableCwds?.length))) {
-            throw new OrchestratorError("WORKSPACE_BUSY", "Cannot fork while another binding change may have an active writable child", true);
-        }
-        const cwds = mergeWorkspaces([source.cwd], source.writableCwds);
-        if (source.sandbox === "read-only")
-            this.assertBindingWorkspaceIdle(state, cwds, exceptOpId);
-        else
-            this.assertWritableWorkspaceIdle(state, cwds, undefined, exceptOpId);
     }
     assertBindingIdle(state, conversationId, role, threadId, exceptOpId) {
         const roles = ownValue(state.conversations, conversationId)?.roles;
@@ -2019,7 +1969,6 @@ export class CodexAppServerClient {
             if (recovery.action === "attach")
                 change.workspaceScopeUnresolved = true;
             if (recovery.action === "fork" && source) {
-                this.assertForkWorkspaceIdle(state, source);
                 if (source.sandbox !== "read-only") {
                     change.writableCwds = mergeWorkspaces([canonicalWorkspace(source.cwd)], source.writableCwds);
                 }
@@ -2183,8 +2132,6 @@ export class CodexAppServerClient {
                     }
                     checkWorkspace(slot.cwd, latest, current);
                     this.assertBindingIdle(state, conversationId, role, slot.threadId, opId);
-                    if (slot.sandbox !== "read-only")
-                        this.assertBindingWorkspaceIdle(state, mergeWorkspaces([slot.cwd], slot.writableCwds), opId);
                     this.assertThreadUnbound(state, conversationId, role, slot.threadId);
                 }
                 catch (error) {
@@ -2241,7 +2188,6 @@ export class CodexAppServerClient {
                 };
                 response = await transport.request("thread/fork", forkParams, { deadline, mutation: true, aroundWrite: this.guardWrite((state) => {
                         this.assertBindingIdle(state, conversationId, role, source.threadId, opId);
-                        this.assertForkWorkspaceIdle(state, source, opId);
                     }) });
             }
             catch (error) {
@@ -2315,12 +2261,6 @@ export class CodexAppServerClient {
             const resumed = await transport.request("thread/resume", resumeParams, {
                 deadline, mutation: true, aroundWrite: this.guardWrite((state) => {
                     this.assertBindingIdle(state, input.conversationId, input.role, input.threadId, opId);
-                    if (role.sandbox !== "read-only") {
-                        this.assertBindingWorkspaceIdle(state, readScope.writableCwds, opId);
-                        if (Object.values(jobs(state)).some((job) => reserved(job) && job.workspaceScopeUnresolved)) {
-                            throw new OrchestratorError("WORKSPACE_BUSY", "A job has an unresolved writable workspace scope", true);
-                        }
-                    }
                 }),
             }).catch(unverifiedResume);
             const resumedId = resumed?.thread?.id;

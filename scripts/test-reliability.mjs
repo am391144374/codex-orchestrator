@@ -717,8 +717,10 @@ const tests = {
         assert.equal(job.turnId, (await startResult(c)).turnId);
         expectError(await tool(c, "codex_turn", { ...args, request_id: "blocked" }), ["THREAD_BUSY"]);
         const contender = f.start("dispatch-contender");
-        expectError(await tool(contender, "codex_turn", { ...args, conversation_id: "contender" }), ["WORKSPACE_BUSY"]);
-        assert.equal(contender.method("turn/start").length, 0);
+        const peerResult = await tool(contender, "codex_turn", { ...args, conversation_id: "contender" });
+        assert.equal(peerResult.isError, false);
+        assert.equal(peerResult.body.status, "completed");
+        assert.equal(contender.method("turn/start").length, 1);
       } else {
         const retried = await c.mcp.callTool("codex_turn", args);
         assert.equal(retried.job_id, id);
@@ -938,12 +940,15 @@ const tests = {
       const owner = f.start("case-owner", { faults: { "turn/start": "hold" } });
       const contender = f.start("case-contender");
       const active = await turn(owner, f, "CASE_OWNER", { cwd: child });
-      for (const cwd of [alias, nested]) {
-        const response = await tool(contender, "codex_turn", turnArgs(f, "CASE_CONFLICT", { cwd, conversation_id: "case-contender" }));
-        expectError(response, ["WORKSPACE_BUSY"]);
-        assert.equal(response.body.job_id, jobId(active));
+      for (const [index, cwd] of [alias, nested].entries()) {
+        const response = await tool(contender, "codex_turn", turnArgs(f, "CASE_CONCURRENT", { cwd, conversation_id: "case-contender-" + index }));
+        assert.equal(response.isError, false);
+        assert.equal(response.body.status, "completed");
       }
-      assert.equal(contender.trace().length, 0);
+      const sameConv = await tool(contender, "codex_turn", turnArgs(f, "SAME_CONV", { cwd: alias, conversation_id: identity }));
+      expectError(sameConv, ["THREAD_BUSY"]);
+      assert.equal(sameConv.body.job_id, jobId(active));
+      assert.equal(contender.method("turn/start").length, 2);
       await finish(owner, active);
       assert.equal((await session(owner, "wait")).status, "completed");
     }],
@@ -1038,12 +1043,12 @@ const tests = {
       const a = f.start("nested-owner", { faults: { "turn/start": "hold" } });
       const b = f.start("nested-contender");
       const active = await turn(a, f, "ROOT_OR_SUB", { cwd: firstCwd });
-      const response = await tool(b, "codex_turn", turnArgs(f, "NESTED_CONFLICT", {
+      const response = await tool(b, "codex_turn", turnArgs(f, "NESTED_CONCURRENT", {
         conversation_id: "nested-contender", cwd: nextCwd,
       }));
-      expectError(response, ["WORKSPACE_BUSY"]);
-      assert.equal(response.body.job_id, jobId(active));
-      assert.equal(b.method("turn/start").length, 0);
+      assert.equal(response.isError, false);
+      assert.equal(response.body.status, "completed");
+      assert.equal(b.method("turn/start").length, 1);
       assert.equal(a.method("thread/start")[0].message.params.cwd, realpathSync(firstCwd));
       await finish(a, active);
     }]),
@@ -1112,16 +1117,22 @@ const tests = {
       await Promise.race([contender, b.seen("in", (message) => message.method === "turn/start", "contending dispatch")]);
       await a.release("turn/start#2", "hold");
       const active = await startResult(a, 1);
-      const loser = await contender;
+      const peerResult = await contender;
       await finish(a, active);
       const ownerResult = await winner;
-      assert.equal(crossDispatches(a, b), 1, "Two MCP processes dispatched work to one owned resource");
-      expectError(loser, sameThread ? ["THREAD_BUSY"] : ["WORKSPACE_BUSY"]);
       assert.equal(ownerResult.status, "completed");
       const { conversations } = f.state();
       assert.equal(conversations[identity].roles.dev.threadId, seeded.threadId);
       assert.equal(conversations[identity].roles.dev.turnCount, 2);
-      if (!sameThread) assert.equal(conversations[other]?.roles?.dev?.turnCount || 0, 0);
+      if (sameThread) {
+        assert.equal(crossDispatches(a, b), 1, "Two MCP processes dispatched work to one owned thread");
+        expectError(peerResult, ["THREAD_BUSY"]);
+      } else {
+        assert.equal(crossDispatches(a, b), 2, "Separate conversations should run concurrently in the same workspace");
+        assert.equal(peerResult.isError, false);
+        assert.equal(peerResult.body.status, "completed");
+        assert.equal(conversations[other].roles.dev.turnCount, 1);
+      }
       assert.equal((await resultFor(b, jobId(seeded))).finalMessage, "SEED");
       assert.equal((await resultFor(b, jobId(ownerResult))).finalMessage, "OWNER");
     }]),
@@ -1231,9 +1242,12 @@ const tests = {
       assert.equal(response.body.requires_reconcile, true);
       assert.equal(f.state().jobs.entries[response.body.job_id].phase, "unknown");
       expectError(await tool(c, "codex_turn", turnArgs(f, "BUSY_ROLE")), ["THREAD_BUSY"]);
+      assert.equal(c.method("turn/start").length, 0);
       const contender = f.start("resume-status-contender");
-      expectError(await tool(contender, "codex_turn", turnArgs(f, "BUSY_SPACE", { conversation_id: "contender" })), ["WORKSPACE_BUSY"]);
-      assert.equal(c.method("turn/start").length + contender.method("turn/start").length, 0);
+      const peerResult = await tool(contender, "codex_turn", turnArgs(f, "FREE_SPACE", { conversation_id: "contender" }));
+      assert.equal(peerResult.isError, false);
+      assert.equal(peerResult.body.status, "completed");
+      assert.equal(contender.method("turn/start").length, 1);
     }]),
     ["legacy-duplicate-slots-block-before-resume-and-fork", async (f) => {
       const shared = legacyDevSlot(f.workspace, "legacy-shared");
@@ -1295,8 +1309,10 @@ const tests = {
         conversation_id: identity, action: "reset", role: "dev", confirm_reset: true,
       }), ["THREAD_BUSY"]);
       expectError(await tool(b, "codex_turn", turnArgs(f, "SAME_THREAD")), ["THREAD_BUSY"]);
-      expectError(await tool(b, "codex_turn", turnArgs(f, "SAME_WORKSPACE", { conversation_id: "legacy-contender" })), ["WORKSPACE_BUSY"]);
       assert.equal(b.trace().length, 0);
+      const peerResult = await tool(b, "codex_turn", turnArgs(f, "SAME_WORKSPACE", { conversation_id: "legacy-contender" }));
+      assert.equal(peerResult.isError, false);
+      assert.equal(peerResult.body.status, "completed");
     }],
     ...["reset", "attach", "fork"].map((action) => ["active-" + action, async (f) => {
       const c = f.start("active", { faults: { "turn/start": "hold" } });
@@ -1307,7 +1323,7 @@ const tests = {
       });
       assert.equal(c.method("thread/fork").length + c.method("thread/resume").length, 0,
         "Binding-changing RPC was dispatched during an active turn");
-      expectError(response, ["THREAD_BUSY", "WORKSPACE_BUSY"]);
+      expectError(response, ["THREAD_BUSY"]);
       assert.equal((await session(c, "status")).roles.dev.threadId, active.threadId);
     }]),
     ...[
@@ -1329,7 +1345,7 @@ const tests = {
       }
       const response = await tool(c, "codex_session", { conversation_id: identity, action: "reset", confirm_reset: true });
       if (mode === "barrier") await c.release("turn/start#1");
-      expectError(response, ["THREAD_BUSY", "WORKSPACE_BUSY"]);
+      expectError(response, ["THREAD_BUSY"]);
     }]),
     ["cwd-check-and-realpath-alias", async (f) => {
       const c = f.start("cwd");

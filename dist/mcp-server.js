@@ -655,7 +655,6 @@ export async function handleToolCall(name, args, client = serverClient) {
                     };
                 }
                 client.assertBindingIdle(st, sessionId);
-                client.assertWritableWorkspaceIdle(st, [targetCwd]);
                 if (managed.activeTaskId === taskId && managed.activeVersion !== version) {
                     managed.lastVerifiedFingerprint = undefined;
                     if (existingTask)
@@ -723,7 +722,6 @@ export async function handleToolCall(name, args, client = serverClient) {
                     throw new OrchestratorError("EVIDENCE_REQUIRED", "Adjudication requires the active contract_version");
                 }
                 client.assertBindingIdle(st, sessionId);
-                client.assertWritableWorkspaceIdle(st, [activeContract.canonicalCwd]);
                 const target = captureWorkspaceSnapshot(activeContract.canonicalCwd);
                 if (!target.complete)
                     throw new OrchestratorError("EVIDENCE_REQUIRED", "Workspace snapshot is incomplete");
@@ -801,7 +799,6 @@ export async function handleToolCall(name, args, client = serverClient) {
                     if (!check.complete)
                         throw new OrchestratorError("EVIDENCE_REQUIRED", "Workspace or baseline snapshot is incomplete");
                     client.assertBindingIdle(st, sessionId);
-                    client.assertWritableWorkspaceIdle(st, [contract.canonicalCwd]);
                     managed.lastVerifiedFingerprint = check.currentFingerprint;
                     const activeTask = ownValue(managed.tasks, contract.taskId);
                     if (activeTask)
@@ -893,7 +890,6 @@ export async function handleToolCall(name, args, client = serverClient) {
                         throw new OrchestratorError("STALE_CONTRACT", "Completion requires the active managed contract and its baseline");
                     }
                     client.assertBindingIdle(st, sessionId);
-                    client.assertWritableWorkspaceIdle(st, [contract.canonicalCwd]);
                     const scope = checkWorkspaceDiff(contract.canonicalCwd, managed.baseline, contract.expectedScope, managed.lastVerifiedFingerprint);
                     if (!scope.complete || !fingerprint || scope.evidenceStale || scope.currentFingerprint !== fingerprint || scope.unexpectedFiles.length) {
                         throw new OrchestratorError("EVIDENCE_REQUIRED", "Completion requires verified, current, in-scope workspace evidence");

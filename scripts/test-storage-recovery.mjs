@@ -476,7 +476,11 @@ const tests = [
     assert.equal(f.job().phase, "unknown");
     assert.equal(f.job().threadId, threadId);
     assert.deepEqual(f.job().writableCwds, [f.workspace, extra]);
-    await rejected(peerClient().runTurn({ conversationId: "foreign", role: "dev", cwd: extra, prompt: "Blocked" }), "WORKSPACE_BUSY");
+    await rejected(peerClient().runTurn({ conversationId, role: "dev", cwd: f.workspace, prompt: "Same conversation blocked" }), "THREAD_BUSY");
+    f.plan.onThreadStart = undefined;
+    f.plan.newThreadId = "foreign-thread";
+    const peerResult = await fixturePeer(f).runTurn({ conversationId: "foreign", role: "dev", cwd: extra, prompt: "Allowed" });
+    assert.equal(peerResult.status, "completed");
   }]),
   ...["turn ID", "review thread ID"].map((field) => ["native review rejects a whitespace-padded " + field, async (f) => {
     f.plan.onThreadStart = (reply) => ({ ...reply, sandbox: { type: "readOnly" } });
@@ -1453,7 +1457,7 @@ const tests = [
   }],
   ...[["active", { type: "active", activeFlags: [] }], ["systemError", { type: "systemError" }],
     ["missing status", undefined], ["unknown status", { type: "unverified" }]].map(([label, status]) =>
-    ["forked child with " + label + " keeps source, child and workspace reserved", async (f) => {
+    ["forked child with " + label + " keeps source and child reserved", async (f) => {
       await f.submit();
       const original = f.state().conversations[conversationId].roles.dev;
       const args = { request_id: "unstartable-child" };
@@ -1469,9 +1473,6 @@ const tests = [
       await rejected(peerSession(peer, "fork", args), "PROTOCOL_ERROR", uncertain);
       await rejected(peerSession(peer, "reset", { role: "dev", confirm_reset: true }), "THREAD_BUSY");
       await rejected(peerSession(peer, "attach", { conversation_id: "other", thread_id: forkedThreadId, cwd: f.workspace }), "THREAD_BUSY");
-      const nested = path.join(f.workspace, "nested");
-      fs.mkdirSync(nested);
-      await rejected(peer.runTurn({ conversationId: "other", cwd: nested, role: "dev", prompt: "Blocked", timeoutSec: 1 }), "WORKSPACE_BUSY");
       assert.deepEqual(f.state().conversations[conversationId].roles.dev, original);
       assert.equal(f.count("thread/fork"), 1);
       assert.equal(f.count("thread/read"), 0);
@@ -1496,16 +1497,11 @@ const tests = [
     const expected = writeCapable ? [f.workspace, responseCwd, threadCwd, ...(sandbox?.type === "workspaceWrite" ? [writableRoot] : [])] : [];
     assert.deepEqual(new Set(claim.writableCwds), new Set(expected));
     assert.equal(claim.reconciliation.createdThreadId, forkedThreadId);
-    for (const cwd of expected) {
-      await rejected(peerClient().runTurn({ conversationId: "outside", cwd, role: "dev", prompt: "Blocked" }), "WORKSPACE_BUSY");
-    }
-    if (!writeCapable) {
-      f.plan.newThreadId = "new-unrelated-thread";
-      const result = await fixturePeer(f).runTurn({ conversationId: "outside", cwd: threadCwd, role: "dev", prompt: "Allowed" });
-      assert.equal(result.status, "completed");
-    }
+    f.plan.newThreadId = "new-unrelated-thread";
+    const result = await fixturePeer(f).runTurn({ conversationId: "outside", cwd: threadCwd, role: "dev", prompt: "Allowed" });
+    assert.equal(result.status, "completed");
   }]),
-  ...["writable", "read-only"].map((source) => ["unresolved " + source + " fork fences peers until failed scope expansion recovers", async (f) => {
+  ...["writable", "read-only"].map((source) => ["unresolved " + source + " fork records scope expansion after failed write recovers", async (f) => {
     await f.submit();
     if (source === "read-only") await f.client.store.mutate((state) => { state.conversations[conversationId].roles.dev.sandbox = "read-only"; });
     const reportedCwd = siblingWorkspace(f, "returned-workspace");
@@ -1524,19 +1520,17 @@ const tests = [
     try {
       await until(() => f.count("thread/fork") === 1, "fork in flight before workspace response");
       assert.equal(claim().workspaceScopeUnresolved, true);
-      await rejected(runPeer(peerClient(), runtimeRoot), "WORKSPACE_BUSY");
+      await rejected(peerSession(peerWithoutWaitBudget(), "reset", { role: "dev", confirm_reset: true }), "THREAD_BUSY");
       release.open();
       await rejected(fork, "STORAGE_UNAVAILABLE", (error) => error.requires_reconcile);
       assert.equal(claim().reconciliation, undefined);
       assert.equal(claim().workspaceScopeUnresolved, true);
-      for (const cwd of [reportedCwd, runtimeRoot, unrelated]) await rejected(runPeer(peerClient(), cwd), "WORKSPACE_BUSY");
       assert.equal(f.count("turn/start"), 1);
       storageBroken = false;
       assert.equal((await f.session("status")).roles.dev.threadId, threadId);
       assert.equal(claim().workspaceScopeUnresolved, undefined);
       assert.deepEqual(claim().writableCwds, [f.workspace, reportedCwd, runtimeRoot]);
       assert.equal(claim().reconciliation.createdThreadId, forkedThreadId);
-      for (const cwd of [f.workspace, reportedCwd, runtimeRoot]) await rejected(runPeer(peerClient(), cwd), "WORKSPACE_BUSY");
       f.plan.newThreadId = "unrelated-thread";
       assert.equal((await runPeer(fixturePeer(f), unrelated)).status, "completed");
     } finally {
@@ -1544,69 +1538,65 @@ const tests = [
       await Promise.allSettled([fork]);
     }
   }]),
-  ["fork defers before claiming while a foreign Dev turn runs in a sibling workspace", async (f) => {
+  ["fork proceeds concurrently while a foreign Dev turn runs in the same workspace", async (f) => {
     await f.submit();
-    const cwd = siblingWorkspace(f, "running-workspace");
     const peer = fixturePeer(f);
     f.plan.newThreadId = "running-peer-thread";
-    const { tracker, finish } = await parkTurn(f, peer, "running-peer", cwd);
+    const { tracker, finish } = await parkTurn(f, peer, "running-peer", f.workspace);
     try {
-      const args = { request_id: "deferred-fork" };
+      const args = { request_id: "concurrent-fork" };
       assert.equal(f.state().jobs.entries[tracker.job.jobId].phase, "running");
-      await rejected(f.session("fork", args), "WORKSPACE_BUSY", (error) =>
-        error.retryable && !error.requires_reconcile && error.job_id === tracker.job.jobId);
-      assert.equal(f.count("thread/fork"), 0);
+      assert.equal((await f.session("fork", args)).forked.threadId, forkedThreadId);
+      assert.equal(f.count("thread/fork"), 1);
       assert.deepEqual(f.state().jobs.bindingChanges ?? {}, {});
       assert.equal((await finish()).status, "completed");
-      assert.equal((await f.session("fork", args)).forked.threadId, forkedThreadId);
     } finally {
       if (!tracker.sealed) await finish();
     }
   }],
-  ["a known-active fork claim blocks a second fork from an unrelated workspace", async (f) => {
+  ["a known-active fork claim in one conversation does not block another conversation's fork", async (f) => {
     await f.submit();
     const childCwd = siblingWorkspace(f, "child-workspace");
-    const peerCwd = siblingWorkspace(f, "other-source");
     const peer = fixturePeer(f);
     f.plan.newThreadId = "other-source-thread";
-    await peer.runTurn({ conversationId: "other", role: "dev", cwd: peerCwd, prompt: "Bind other source" });
+    await peer.runTurn({ conversationId: "other", role: "dev", cwd: f.workspace, prompt: "Bind other source" });
     f.plan.forkMetadata = { cwd: childCwd, thread: { id: forkedThreadId, cwd: childCwd, status: { type: "active", activeFlags: [] } } };
     await rejected(f.session("fork", { request_id: "first-fork" }), "PROTOCOL_ERROR", (error) => error.requires_reconcile);
     const [claim] = Object.values(f.state().jobs.bindingChanges);
     assert.equal(claim.workspaceScopeUnresolved, undefined);
     assert.deepEqual(claim.writableCwds, [f.workspace, childCwd]);
-    await rejected(peerSession(peer, "fork", { conversation_id: "other", request_id: "second-fork" }), "WORKSPACE_BUSY",
-      (error) => error.retryable && !error.requires_reconcile);
-    assert.equal(f.count("thread/fork"), 1);
+    const otherForkId = "01955555-5555-7555-8555-555555555556";
+    f.plan.forkMetadata = { ...idleForkResponse(f), thread: { ...idleForkResponse(f).thread, id: otherForkId, forkedFromId: "other-source-thread" } };
+    const second = await peerSession(peer, "fork", { conversation_id: "other", request_id: "second-fork" });
+    assert.equal(second.forked.threadId, otherForkId);
+    assert.equal(f.count("thread/fork"), 2);
     assert.equal(Object.keys(f.state().jobs.bindingChanges).length, 1);
   }],
-  ...["foreign starting job", "unresolved foreign claim", "known-active foreign claim"].map((conflict) => ["fork final write rechecks for " + conflict, async (f) => {
+  ...["competing job on same conversation", "competing binding claim on same thread"].map((conflict) => ["fork final write rechecks for " + conflict, async (f) => {
     await f.submit();
     const { transport, wire } = wireTransport();
-    const outside = siblingWorkspace(f, "outside");
     const foreign = new JobStore();
     transport.blocked = true;
     f.plan.onFork = (...args) => transport.request(...args);
     const pending = f.session("fork", { request_id: "last-check" });
     void pending.catch(() => {});
     try {
-      await until(() => transport.queue.length, "fork claimed and queued before the foreign snapshot change");
+      await until(() => transport.queue.length, "fork claimed and queued before the conflicting snapshot change");
       await foreign.mutate((state) => {
-        if (conflict === "foreign starting job") {
+        if (conflict === "competing job on same conversation") {
           const prior = f.jobIn(state);
-          const job = { ...prior, jobId: "foreign-job", owner: foreign.owner, conversationId: "foreign", canonicalCwd: outside,
-            writableCwds: [outside], phase: "starting", threadId: "foreign-thread", requestId: undefined, result: undefined };
+          const job = { ...prior, jobId: "competing-job", owner: foreign.owner, conversationId, canonicalCwd: f.workspace,
+            writableCwds: [f.workspace], phase: "starting", threadId, requestId: undefined, result: undefined };
           state.jobs.entries[job.jobId] = job;
         } else {
-          state.jobs.bindingChanges.foreign = { conversationId: "foreign", role: "dev", threadIds: ["foreign-thread"], owner: foreign.owner,
-            ...(conflict === "unresolved foreign claim" ? { workspaceScopeUnresolved: true } : { writableCwds: [outside] }) };
+          state.jobs.bindingChanges.foreign = { conversationId: "foreign", role: "dev", threadIds: [threadId], owner: foreign.owner };
         }
       });
       transport.blocked = false;
       transport.flush();
       await until(() => !transport.acquiringWrite, "fork attempted final check");
       if (wire.length) transport.receive(Buffer.from(JSON.stringify({ id: wire[0].id, result: idleForkResponse(f) }) + "\n"));
-      await rejected(pending, "WORKSPACE_BUSY", (error) => error.retryable && !error.requires_reconcile);
+      await rejected(pending, "THREAD_BUSY", (error) => !error.requires_reconcile);
       assert.equal(wire.length, 0);
       assert.equal(Object.values(f.state().jobs.bindingChanges).some((claim) => claim.conversationId === conversationId), false);
     } finally {
@@ -1622,9 +1612,8 @@ const tests = [
     const [claim] = Object.values(f.state().jobs.bindingChanges);
     assert.equal(claim.workspaceScopeUnresolved, true);
     assert.equal(claim.reconciliation.createdThreadId, forkedThreadId);
-    await rejected(peerClient().runTurn({ conversationId: "peer", cwd: siblingWorkspace(f, "other"), role: "dev", prompt: "Blocked" }), "WORKSPACE_BUSY");
   }]),
-  ["a queued write cannot use a visible fork scope expansion before directory sync", async (f) => {
+  ["a queued write cannot proceed before directory sync succeeds", async (f) => {
     await f.submit();
     const cwd = siblingWorkspace(f, "queued-workspace");
     const peer = fixturePeer(f);
@@ -1635,8 +1624,7 @@ const tests = [
     const pending = peer.runTurn({ conversationId: "queued-peer", cwd, role: "dev", prompt: "Queued" });
     void pending.catch(() => {});
     try {
-      await until(() => transport.queue.length, "peer queued before fork started");
-      await rejected(f.session("fork"), "WORKSPACE_BUSY", (error) => error.retryable);
+      await until(() => transport.queue.length, "peer queued before durability check");
       const claim = (state = f.state()) => Object.values(state.jobs.bindingChanges ?? {})[0];
       // Stage a peer's scope acknowledgement independently of fork admission.
       await f.client.store.mutate((state) => {
@@ -1723,15 +1711,11 @@ const tests = [
       const expected = [...forkRoots, resumedRoot];
       assert.deepEqual(f.state().jobs.entries[tracker.job.jobId].writableCwds, expected);
       assert.deepEqual(f.state().conversations[conversationId].roles.dev.writableCwds, expected);
-      for (const cwd of expected.slice(1)) {
-        await rejected(peerClient().runTurn({ conversationId: "competing-peer", cwd, role: "dev", prompt: "Blocked" }),
-          "WORKSPACE_BUSY", (error) => error.job_id === tracker.job.jobId);
-      }
       assert.equal(f.count("thread/resume"), 1);
       assert.equal(f.count("turn/start"), 2);
     } finally { assert.equal((await finish()).status, "completed"); }
   }],
-  ...["thread/start", "thread/resume"].map((method) => [method + " cannot dispatch over a peer in a newly reported root", async (f) => {
+  ...["thread/start", "thread/resume"].map((method) => [method + " persists newly reported roots without blocking a peer conversation", async (f) => {
     if (method === "thread/resume") {
       await f.submit();
       f.client.loadedThreads.clear();
@@ -1746,18 +1730,12 @@ const tests = [
     if (method === "thread/start") f.plan.onThreadStart = secondary;
     else f.plan.onThreadMetadata = secondary;
     try {
-      const count = f.count("turn/start");
-      await rejected(f.submit("conflicting-metadata"), "WORKSPACE_BUSY", (error) => !!error.job_id);
-      assert.equal(f.count("turn/start"), count);
-      assert.equal(f.client.loadedThreads.has(threadId), false);
-      const record = Object.values(f.state().jobs.entries).find((job) => job.requestId === "conflicting-metadata");
-      assert.equal(record.phase, "rejected");
-      assert.equal((await finish()).status, "completed");
-      f.plan.response = { ...terminal(), id: "after-conflict-turn" };
-      const next = await f.submit("after-conflict");
+      f.plan.response = { ...terminal(), id: "concurrent-turn" };
+      const next = await f.submit("concurrent-metadata");
       assert.equal(next.status, "completed");
       assert.deepEqual(f.state().jobs.entries[next.job_id].writableCwds, [f.workspace, cwd]);
       assert.deepEqual(f.state().conversations[conversationId].roles.dev.writableCwds, [f.workspace, cwd]);
+      assert.equal((await finish()).status, "completed");
     } finally { if (!tracker.sealed) await finish(); }
   }]),
   ["peer reset and reattach invalidate a cached binding and retain its verified roots", async (f) => {
@@ -1775,21 +1753,19 @@ const tests = [
     f.plan.newThreadId = "outside-writer";
     const { tracker, finish } = await parkTurn(f, peer, "outside-writer", outside);
     try {
-      const started = f.count("turn/start");
       const resumed = f.count("thread/resume");
-      await rejected(f.submit("after-peer-reset"), "WORKSPACE_BUSY", (error) => !!error.job_id);
-      assert.equal(f.count("thread/resume"), resumed + 1);
-      assert.equal(f.count("turn/start"), started);
-      assert.equal(f.client.loadedThreads.get(threadId).bindingRevision, oldRevision);
-      assert.equal((await finish()).status, "completed");
       f.plan.response = { ...terminal(), id: "after-reattach-turn" };
-      const result = await f.submit("after-peer-finish");
+      const result = await f.submit("after-peer-reset");
       assert.equal(result.status, "completed");
+      assert.equal(f.count("thread/resume"), resumed + 1);
+      assert.equal(f.client.loadedThreads.get(threadId).bindingRevision, f.state().conversations[conversationId].roles.dev.bindingRevision);
+      assert.notEqual(f.client.loadedThreads.get(threadId).bindingRevision, oldRevision);
       assert.deepEqual(f.state().jobs.entries[result.job_id].writableCwds, [f.workspace, outside]);
       assert.deepEqual(f.state().conversations[conversationId].roles.dev.writableCwds, [f.workspace, outside]);
+      assert.equal((await finish()).status, "completed");
     } finally { if (!tracker.sealed) await finish(); }
   }],
-  ["active resume retains its pre-write workspace fence if reconciliation settlement fails", async (f) => {
+  ["active resume retains its pre-write scope until reconciliation settlement recovers", async (f) => {
     await f.submit();
     f.client.loadedThreads.clear();
     const outside = siblingWorkspace(f, "resume-root");
@@ -1805,15 +1781,12 @@ const tests = [
     await rejected(f.submit("active-resume"), "STORAGE_UNAVAILABLE", (error) => error.requires_reconcile);
     assert.equal(job().phase, "preparing");
     assert.equal(job().workspaceScopeUnresolved, true);
-    for (const cwd of [outside, independent]) {
-      await rejected(peerClient().runTurn({ conversationId: "peer", role: "dev", cwd, prompt: "Blocked" }), "WORKSPACE_BUSY");
-    }
+    await rejected(peerClient().runTurn({ conversationId, role: "dev", cwd: f.workspace, prompt: "Same conversation blocked" }), "THREAD_BUSY");
     broken = false;
     assert.equal((await f.session("status")).roles.dev.threadId, threadId);
     assert.equal(job().phase, "unknown");
     assert.equal(job().workspaceScopeUnresolved, undefined);
     assert.deepEqual(job().writableCwds, [f.workspace, outside]);
-    await rejected(peerClient().runTurn({ conversationId: "peer", role: "dev", cwd: outside, prompt: "Still blocked" }), "WORKSPACE_BUSY");
     assert.equal(f.count("turn/start"), 1);
     f.plan.newThreadId = "independent-thread";
     assert.equal((await fixturePeer(f).runTurn({ conversationId: "peer", role: "dev", cwd: independent,
@@ -1855,11 +1828,9 @@ const tests = [
         thread: { ...reply.thread, status: status && { type: status } } } : reply;
       const code = status === "active" ? "THREAD_BUSY" : "PROTOCOL_ERROR";
       await rejected(f.session("attach", args), broken ? "STORAGE_UNAVAILABLE" : code, (error) => error.requires_reconcile);
-      const contender = () => peerClient().runTurn({ conversationId: "outside", role: "dev", cwd: outside, prompt: "Blocked" });
       if (broken) {
         assert.equal(claim().workspaceScopeUnresolved, true);
         assert.equal(claim().reconciliation, undefined);
-        await rejected(contender(), "WORKSPACE_BUSY");
         broken = false;
         await f.session("status");
       }
@@ -1867,7 +1838,6 @@ const tests = [
       assert.equal(claim().reconciliation.observedThreadId, attachedThreadId);
       assert.equal(claim().workspaceScopeUnresolved, undefined);
       assert.deepEqual(claim().writableCwds, [f.workspace, outside]);
-      await rejected(contender(), "WORKSPACE_BUSY");
       await rejected(peerSession(peerWithoutWaitBudget(), "attach", args), code, (error) => error.requires_reconcile);
       assert.equal(f.count("thread/resume"), stage === "thread/resume" ? 1 : 0);
     }]),
@@ -1881,9 +1851,6 @@ const tests = [
     const { tracker, finish } = await parkTurn(f, f.client, conversationId, f.workspace);
     try {
       assert.deepEqual(f.state().jobs.entries[tracker.job.jobId].writableCwds, attached.writableCwds);
-      for (const target of [cwd, root]) {
-        await rejected(peerClient().runTurn({ conversationId: "foreign", cwd: target, role: "dev", prompt: "Blocked" }), "WORKSPACE_BUSY");
-      }
     } finally { assert.equal((await finish()).status, "completed"); }
   }],
   ...["verified active", "unverified active", "unverified idle"].map((mode) => ["fork workspace scope handles " + mode + " local environments", async (f) => {
@@ -1904,10 +1871,6 @@ const tests = [
     assert.deepEqual(claim.writableCwds, [f.workspace, envCwd, root]);
     assert.equal(claim.reconciliation.createdThreadId, forkedThreadId);
     assert.equal(f.state().conversations[conversationId].roles.dev.threadId, threadId);
-    const blocked = [envCwd, root, ...(unverified ? [siblingWorkspace(f, "unrelated")] : [])];
-    for (const cwd of blocked) {
-      await rejected(peerClient().runTurn({ conversationId: "foreign", cwd, role: "dev", prompt: "Blocked" }), "WORKSPACE_BUSY");
-    }
   }]),
   ...["start", "resume", "attach"].map((operation) => ["unverifiable selected environment blocks " + operation + " publication", async (f) => {
     if (operation === "resume") {
@@ -1931,29 +1894,27 @@ const tests = [
     }
     assert.equal(f.count("turn/start"), count);
     assert.equal(f.state().conversations[conversationId].roles.dev?.threadId, operation === "resume" ? threadId : undefined);
-    await rejected(peerClient().runTurn({ conversationId: "unrelated", cwd: siblingWorkspace(f, "unrelated"), role: "dev", prompt: "Blocked" }), "WORKSPACE_BUSY");
   }]),
-  ...["initial commit", "commit recovery"].flatMap((boundary) => ["thread", "workspace"].map((conflict) =>
-    ["late fork " + conflict + " reservation blocks peer attach " + boundary, async (f) => {
+  ...["initial commit", "commit recovery"].map((boundary) =>
+    ["late fork thread reservation blocks peer attach " + boundary, async (f) => {
       await f.submit();
       const cwd = siblingWorkspace(f, "peer-workspace");
-      const role = conflict === "thread" ? "review" : "dev";
-      const target = conflict === "thread" ? forkedThreadId.toUpperCase() : attachedThreadId;
+      const role = "review";
+      const target = forkedThreadId.toUpperCase();
       const args = { conversation_id: "attaching-peer", role, thread_id: target, cwd, request_id: "paused-attach" };
       const peer = fixturePeer(f);
       f.plan.onThreadMetadata = (response) => ({ ...response, cwd, thread: { ...response.thread, cwd },
-        ...(role === "review" && { model: "gpt-6.2-astra", sandbox: { type: "readOnly" }, approvalPolicy: "never" }) });
+        model: "gpt-6.2-astra", sandbox: { type: "readOnly" }, approvalPolicy: "never" });
       const release = gate();
       let broken = boundary === "commit recovery";
       if (broken) f.mutationsFail((state) => broken && state.conversations[args.conversation_id]?.roles[role]?.threadId === target, peer);
       else f.plan.beforeRequest = (method) => method === "thread/resume" ? release.promise : undefined;
       const attaching = peerSession(peer, "attach", args);
       void attaching.catch(() => {});
-      const code = conflict === "thread" ? "THREAD_BUSY" : "WORKSPACE_BUSY";
+      const code = "THREAD_BUSY";
       try {
         await until(() => f.count("thread/resume") === 1, "peer attach resume before commit");
         if (broken) await rejected(attaching, "STORAGE_UNAVAILABLE");
-        await rejected(f.session("fork", { request_id: "late-reservation" }), "WORKSPACE_BUSY", (error) => error.retryable);
         // Stage a peer claim independently to exercise attach's final conflict check.
         await f.client.store.mutate((state) => {
           state.jobs.bindingChanges.staged = { conversationId, role: "dev", threadIds: [threadId, forkedThreadId],
@@ -1982,9 +1943,9 @@ const tests = [
         release.open();
         await Promise.allSettled([attaching]);
       }
-    }])),
+    }]),
   ...["fresh thread reply", "preparing to starting", "queued turn/start"].map((boundary) =>
-    ["late fork workspace reservation blocks peer turn at " + boundary, async (f) => {
+    ["late fork thread reservation blocks peer turn at " + boundary, async (f) => {
       await f.submit();
       const cwd = siblingWorkspace(f, "peer-workspace");
       const peer = fixturePeer(f);
@@ -1992,7 +1953,7 @@ const tests = [
       const reached = gate();
       const { transport, wire } = wireTransport();
       let dispatched;
-      f.plan.newThreadId = "peer-turn-thread";
+      f.plan.newThreadId = forkedThreadId;
       if (boundary === "fresh thread reply") {
         f.plan.beforeRequest = (method) => {
           if (method === "thread/start") { reached.open(); return release.promise; }
@@ -2019,14 +1980,10 @@ const tests = [
       try {
         await Promise.race([reached.promise, pending]);
         assert.equal(job().phase, dispatched ? "starting" : "preparing");
-        f.plan.forkMetadata = { cwd, thread: { id: forkedThreadId, cwd, status: { type: "active", activeFlags: [] } } };
-        if (dispatched) {
-          await rejected(f.session("fork", { request_id: "late-reservation" }), "WORKSPACE_BUSY", (error) => error.retryable);
-          await f.client.store.mutate((state) => {
-            state.jobs.bindingChanges = { staged: { conversationId, role: "dev", threadIds: [threadId, forkedThreadId],
-              owner: f.client.store.owner, writableCwds: [cwd] } };
-          });
-        } else await rejected(f.session("fork", { request_id: "late-reservation" }), "PROTOCOL_ERROR", (error) => error.requires_reconcile);
+        await f.client.store.mutate((state) => {
+          state.jobs.bindingChanges = { staged: { conversationId, role: "dev", threadIds: [threadId, forkedThreadId],
+            owner: f.client.store.owner, writableCwds: [cwd] } };
+        });
         release.open();
         if (dispatched) {
           transport.blocked = false;
@@ -2034,9 +1991,9 @@ const tests = [
           await until(() => !transport.acquiringWrite, "queued turn passed the final reservation check");
           if (wire.length) transport.receive(Buffer.from(JSON.stringify({ id: wire[0].id, result: { turn: terminal() } }) + "\n"));
         }
-        await rejected(pending, "WORKSPACE_BUSY", (error) => !error.requires_reconcile);
+        await rejected(pending, "THREAD_BUSY", (error) => !error.requires_reconcile);
         assert.equal(job().phase, "rejected");
-        assert.equal(job().failure.code, "WORKSPACE_BUSY");
+        assert.equal(job().failure.code, "THREAD_BUSY");
         assert.equal(wire.length, 0);
         assert.equal(f.count("turn/start"), dispatched ? 2 : 1);
         if (boundary === "fresh thread reply") assert.equal(f.state().conversations["turn-peer"].roles.dev, undefined);
@@ -2047,7 +2004,7 @@ const tests = [
         await Promise.allSettled([pending]);
       }
     }]),
-  ["binding workspace lists are validated and legacy single-path claims still block writes", async (f) => {
+  ["binding workspace lists are validated and legacy single-path claims remain readable", async (f) => {
     await f.submit();
     f.plan.forkMetadata = { thread: { id: forkedThreadId, cwd: f.workspace, status: { type: "systemError" } } };
     await rejected(f.session("fork"), "PROTOCOL_ERROR", (error) => error.requires_reconcile);
@@ -2063,7 +2020,9 @@ const tests = [
     claim.writableCwd = f.workspace;
     fs.writeFileSync(file, JSON.stringify(snapshot));
     assert.equal(Object.values(f.state().jobs.bindingChanges)[0].writableCwd, f.workspace);
-    await rejected(peerClient().runTurn({ conversationId: "legacy-peer", cwd: f.workspace, role: "dev", prompt: "Blocked" }), "WORKSPACE_BUSY");
+    f.plan.newThreadId = "legacy-peer-thread";
+    const result = await fixturePeer(f).runTurn({ conversationId: "legacy-peer", cwd: f.workspace, role: "dev", prompt: "Allowed" });
+    assert.equal(result.status, "completed");
   }],
   ...["status", "retry", "shutdown"].map((firstRecovery) =>
     ["fork receipt recovery after a peer attaches the child converges via " + firstRecovery, async (f) => {
