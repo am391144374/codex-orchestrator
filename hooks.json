@@ -3,14 +3,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "'/Users/liushijie/.nvm/versions/node/v22.19.0/bin/node' './dist/hook-guard.js' session-start",
+        "command": "node ./dist/hook-guard.js session-start",
         "timeout": 10
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "'/Users/liushijie/.nvm/versions/node/v22.19.0/bin/node' './dist/hook-guard.js' pre-invocation",
+        "command": "node ./dist/hook-guard.js pre-invocation",
         "timeout": 10
       }
     ],
@@ -20,7 +20,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "'/Users/liushijie/.nvm/versions/node/v22.19.0/bin/node' './dist/hook-guard.js' pre-tool-use",
+            "command": "node ./dist/hook-guard.js pre-tool-use",
             "timeout": 10
           }
         ]
