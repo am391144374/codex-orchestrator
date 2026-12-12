@@ -50,12 +50,14 @@ export async function startWaitServer(instanceId, wait) {
             if (!isRecord(request) || request.instanceId !== instanceId ||
                 typeof request.jobId !== "string" || typeof request.conversationId !== "string")
                 return socket.destroy();
-            const { jobId, conversationId } = request;
+            const { jobId, conversationId, afterInteraction } = request;
+            if (afterInteraction !== undefined && typeof afterInteraction !== "string")
+                return socket.destroy();
             const send = (outcome) => {
                 if (!socket.destroyed)
                     socket.end(JSON.stringify(outcome) + "\n");
             };
-            void wait(conversationId, jobId, controller.signal).then((payload) => send({ exitCode: 0, payload }), (error) => send(waitError(error instanceof OrchestratorError ? error :
+            void wait(conversationId, jobId, controller.signal, afterInteraction).then((payload) => send({ exitCode: 0, payload }), (error) => send(waitError(error instanceof OrchestratorError ? error :
                 new OrchestratorError("WAIT_FAILED", String(error), false, true, jobId))));
         });
     });

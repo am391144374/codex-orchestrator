@@ -2,7 +2,7 @@ import { fork } from "node:child_process";
 import net from "node:net";
 import readline from "node:readline";
 import { OrchestratorError } from "./app-server-transport.js";
-import { isRecord } from "./config.js";
+import { isRecord, resolveDataDir, type Host } from "./config.js";
 
 export interface BrokerCallResult {
   isError: boolean;
@@ -68,16 +68,15 @@ export function brokerRequest(
 }
 
 // Probe only the control channel. Never retry a submitted tool call.
-export async function ensureBroker(socketPath: string): Promise<void> {
+export async function ensureBroker(socketPath: string): Promise<unknown> {
   try {
-    await brokerRequest(socketPath, "ping", {}, 2000);
-    return;
+    return await brokerRequest(socketPath, "ping", {}, 2000);
   } catch (error) {
     if (!(error instanceof OrchestratorError) || error.code !== "TRANSPORT_LOST" || !/ENOENT|ECONNREFUSED/.test(error.message)) throw error;
   }
   const child = fork(new URL("./broker.js", import.meta.url), [], {
     detached: true, windowsHide: true, stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: [],
-    env: { ...process.env, CODEX_ORCHESTRATOR_BROKER_SOCKET: socketPath },
+    env: { ...process.env, CODEX_ORCHESTRATOR_DATA_DIR: resolveDataDir(true), CODEX_ORCHESTRATOR_BROKER_SOCKET: socketPath },
   });
   try {
     await new Promise<void>((resolve, reject) => {
@@ -91,15 +90,16 @@ export async function ensureBroker(socketPath: string): Promise<void> {
     if (child.connected) child.disconnect();
     child.unref();
   }
-  await brokerRequest(socketPath, "ping", {}, 2000);
+  return brokerRequest(socketPath, "ping", {}, 2000);
 }
 
 export async function callToolViaBroker(
   socketPath: string,
   name: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  host: Host = "agy",
 ): Promise<BrokerCallResult> {
-  const result = await brokerRequest(socketPath, "tools/call", { name, arguments: args });
+  const result = await brokerRequest(socketPath, "tools/call", { name, arguments: args, host });
   if (!isRecord(result) || typeof result.isError !== "boolean") {
     throw new OrchestratorError("PROTOCOL_ERROR", "Malformed broker tools/call response");
   }

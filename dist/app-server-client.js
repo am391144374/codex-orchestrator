@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { AppServerTransport, OrchestratorError, validProtocolId, validRpcId } from "./app-server-transport.js";
-import { canonicalWorkspace, clampTurnTimeoutSec, getOrCreateConversation, isHighRiskCommand, isProcessAlive, isRecord, loadConfig, ownValue, } from "./config.js";
+import { canonicalWorkspace, clampTurnTimeoutSec, conversationHost, getOrCreateConversation, isHighRiskCommand, isProcessAlive, isRecord, loadConfig, ownValue, } from "./config.js";
 import { checkStage } from "./workflow.js";
 import { assertManagedSubmission, contractKey, observeBudgetAndScope, validateDevReport } from "./convergence.js";
 import { buildDynamicToolsForRole, normalizeDynamicToolResponse } from "./dynamic-handoff.js";
@@ -267,7 +267,7 @@ export class CodexAppServerClient {
             process.stderr.write("[codex-orchestrator] Monitor update failed\n");
         }
     }
-    async waitOnSocket(conversationId, id, signal) {
+    async waitOnSocket(conversationId, id, signal, afterInteraction) {
         const job = this.ownedJob(conversationId, id);
         if (job.owner.instanceId !== this.store.owner.instanceId) {
             throw this.dispatchUnknown(id, "Job belongs to a different server instance");
@@ -275,7 +275,7 @@ export class CodexAppServerClient {
         // A concurrent idempotent submission may already see the reservation before turn/start returns.
         await this.dispatches.get(id);
         signal.throwIfAborted();
-        return this.waitForJob(id, undefined, false, signal);
+        return this.waitForJob(id, undefined, false, signal, afterInteraction);
     }
     withWaitHandle(view, jobId, conversationId) {
         return { ...view, waitCommand: buildWaitCommand({ scriptPath: WAIT_JOB_SCRIPT, jobId, conversationId }) };
@@ -762,7 +762,8 @@ export class CodexAppServerClient {
         };
         const entry = { rpcId, tracker, summary, ready: false };
         this.interactions.set(key, entry);
-        if (autoAccept && !tracker.cancelling) {
+        // Pi dialogs require a human decision even when the AGY host enables automatic approvals.
+        if (autoAccept && tracker.job.host !== "pi" && !tracker.cancelling) {
             const active = () => this.interactions.get(key) === entry && !tracker.sealed && !tracker.cancelling;
             const write = tracker.transport.send({ id: rpcId, result: { decision: "accept" } }, undefined, active).then(() => {
                 tracker.autoApprovedCount++;
@@ -1015,6 +1016,7 @@ export class CodexAppServerClient {
             const workflow = flow && purpose ? checkStage(entries, input.conversationId, contract, purpose, input.role, kind, input.riskTier) : undefined;
             const record = {
                 jobId: existing ? existing.jobId : newJobId, attemptId, conversationId: input.conversationId, role: input.role,
+                host: conversationHost(input.conversationId),
                 canonicalCwd: cwd, writableCwds, writeCapable, kind, owner: this.store.owner, requestId: input.requestId,
                 payloadHash: hash, createdAt: new Date().toISOString(), phase: "preparing", threadId: slot?.threadId,
                 ...(input.contractRef && { contractRef: input.contractRef }),
@@ -1539,7 +1541,7 @@ export class CodexAppServerClient {
                 await this.persistSteer(key, settlement);
         }
     }
-    async waitForJob(id, timeoutSec, asyncMode = false, signal) {
+    async waitForJob(id, timeoutSec, asyncMode = false, signal, afterInteraction) {
         const effectiveTimeoutSec = asyncMode || signal ? 0 : clampTurnTimeoutSec(timeoutSec, loadConfig().defaultTurnTimeoutSec);
         // Socket waits have no deadline. Only MCP tool calls use bounded wait slices.
         const deadline = signal ? Infinity : performance.now() + effectiveTimeoutSec * 1000;
@@ -1568,7 +1570,8 @@ export class CodexAppServerClient {
             const remaining = deadline - performance.now();
             if (tracker && !tracker.sealed) {
                 const pending = this.readyInteractionFor(tracker);
-                if (pending || remaining <= 0) {
+                // Pi keeps a socket open while a human dialog is visible or deferred.
+                if ((pending && pending.summary.interactionId !== afterInteraction) || remaining <= 0) {
                     const view = { ...resultView(tracker.job, tracker.slot, tracker), ...(!signal && { effectiveTimeoutSec }), recentProgress: tracker.progress.slice() };
                     return pending
                         ? { ...view, status: "awaiting_interaction", interaction: pending.summary }

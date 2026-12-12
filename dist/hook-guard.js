@@ -1,7 +1,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { answerableInteractions, getConfigPath, getStatePath, isCodexEnabled, isRecord, loadConfig, loadState, ownValue, resolveDataDir, } from "./config.js";
+import { answerableInteractions, conversationHost, getConfigPath, getStatePath, isCodexEnabled, isRecord, loadConfig, loadState, ownValue, resolveDataDir, } from "./config.js";
 import { isPathWithinRoot, resolvePathWithMissingTail } from "./filesystem-path.js";
 import { JobStore } from "./job-store.js";
 const WRITE_TOOLS = new Set([
@@ -41,6 +41,9 @@ function isSafeNonCodeWritePath(resolvedTarget, input, dataDir) {
 }
 export function evaluateHook(stage, input) {
     const conversationId = typeof input.conversationId === "string" ? input.conversationId.trim() : "";
+    if (conversationHost(conversationId) !== "agy") {
+        return stage === "pre-tool-use" ? { decision: "deny", reason: "Reserved Pi session namespace" } : {};
+    }
     const workspacePaths = Array.isArray(input.workspacePaths) ? input.workspacePaths : [];
     const cwd = input.cwd || workspacePaths[0];
     const toolName = input.toolCall?.name || "";

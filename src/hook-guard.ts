@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   answerableInteractions,
+  conversationHost,
   getConfigPath,
   getStatePath,
   isCodexEnabled,
@@ -78,6 +79,9 @@ function isSafeNonCodeWritePath(
 
 export function evaluateHook(stage: string, input: HookPayload): Record<string, unknown> {
   const conversationId = typeof input.conversationId === "string" ? input.conversationId.trim() : "";
+  if (conversationHost(conversationId) !== "agy") {
+    return stage === "pre-tool-use" ? { decision: "deny", reason: "Reserved Pi session namespace" } : {};
+  }
   const workspacePaths = Array.isArray(input.workspacePaths) ? input.workspacePaths : [];
   const cwd = input.cwd || workspacePaths[0];
   const toolName = input.toolCall?.name || "";

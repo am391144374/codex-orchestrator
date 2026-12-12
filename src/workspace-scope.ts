@@ -117,6 +117,7 @@ function tryGit(cwd: string, args: string[]): string | undefined {
   try {
     return execFileSync("git", args, {
       cwd,
+      windowsHide: true,
       stdio: ["ignore", "pipe", "ignore"],
       encoding: "utf8",
       maxBuffer: 8 * 1024 * 1024,

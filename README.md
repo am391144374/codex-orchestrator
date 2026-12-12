@@ -1,17 +1,17 @@
 # Codex Orchestrator
 
-面向 **Antigravity** 的多角色 Codex 编排插件。由 Antigravity 担任统一的需求对齐、方案收敛与验收网关（Tech Lead & Acceptance Gate），将重型代码调研、多文件实现与独立代码审查委派给持久化的 **Codex App Server** 角色线程，在保持 Prompt Cache 复用与交互可控的同时，降低主会话上下文膨胀。
+面向 **Antigravity（AGY）和 Pi** 的 Codex 任务管理工具。两种宿主可共用一个独立 Broker，通过持久化的 Codex App Server 线程执行调研、开发与审查。每个会话独立接收任务结果和审批请求。
 
 ## 核心特性
 
 - **多角色持久线程**：内置 `dev`（实现）、`review`（只读独立审查）、`research`（只读调研）角色，各角色维护独立的 Codex Thread，避免调研、开发与审查互相污染上下文。
 - **瘦协调器与零轮询唤醒**：
   - 通过 `context_files` 按文件路径传参，避免在 Prompt 中粘贴大段源码或日志。
-  - 支持 `async: true` 异步提交，返回 `waitCommand`（`dist/wait-job.js`）。后台命令通过本地 Socket 等待任务完成、失败或需要交互，默认无超时，等待期间不轮询。
+  - Pi 原生扩展自动订阅任务事件。AGY 支持 `async: true` 异步提交，返回 `waitCommand`（`dist/wait-job.js`）。后台命令通过本地 Socket 等待任务完成、失败或需要交互，默认无超时，等待期间不轮询。
   - 超长输出默认压缩并持久化落盘（`outputTruncated: true` + `fullOutputPath`），可按需通过 `codex_result(full=true)` 读取完整内容。
 - **交互审批与安全门禁**：
   - 完整承接 Codex 原生交互请求（命令审批、文件变更审批、权限授予、用户输入、Elicitation）。
-  - 通过 `SessionStart` / `PreInvocation` / `PreToolUse` Hooks 自动注入会话标识并拦截主会话直接改写工作区代码（Markdown 文档 `.md` / `.mdx` / `.markdown` 仍允许直接编辑）。
+  - AGY 通过 `SessionStart` / `PreInvocation` / `PreToolUse` Hooks 自动注入会话标识并拦截主会话直接改写工作区代码（Markdown 文档 `.md` / `.mdx` / `.markdown` 仍允许直接编辑）。
 - **工程收敛与可选受管模式**：支持任务契约版本管理（`set_contract`）、审查缺陷裁决（`adjudicate`）、改动范围与指纹校验（`verify_scope`）、多任务切换及可选的自适应路由与共享 Broker。
 - **幂等、并发与故障恢复**：
   - 支持 `request_id` + payload 哈希幂等重试，冲突时返回 `IDEMPOTENCY_CONFLICT`。
@@ -25,7 +25,9 @@ flowchart LR
     U[用户] --> AGY[Antigravity 主会话<br/>规划 / 决策 / 验收]
     AGY -->|Hooks 注入与写保护| H[hook-guard.js]
     AGY -->|MCP Tool Calls| MCP[MCP Server]
-    MCP <-->|本地 IPC| B[共享 Broker]
+    U --> PI[Pi 主会话]
+    PI <-->|原生工具与 Socket 通知| B[共享 Broker]
+    MCP <-->|本地 IPC| B
     B <-->|JSON-RPC stdio| APP[Codex App Server]
     B <-->|原子快照 + 文件锁| STORE[(config.json / state.json)]
     B <-->|SSE 进度与配置接口| UI[桌面客户端 / 浏览器]
@@ -38,11 +40,41 @@ flowchart LR
 
 ### 前置要求
 
-- **Node.js** 22+ 与 **pnpm**
+- **Node.js** 22+（从源码构建时另需 **pnpm**）
 - 已安装并完成登录认证的 **Codex CLI**（支持 `codex app-server`）
-- **Antigravity**（IDE 或 CLI）
+- **Pi** 或 **Antigravity**（IDE 或 CLI），可单独安装
 
-### 1. 克隆并构建
+### 在 Pi 中安装
+
+Pi 1.7.0 需要 Node.js 22.19 或更新版本。macOS Apple Silicon 和 Windows x64 共用同一份 Pi 插件，桌面客户端按平台分别打包。仓库自带运行用的 `dist/`，无需安装 AGY、注册额外的 MCP 或先编译。进入含 `pi/index.js` 的仓库根目录后，按平台执行安装命令。
+
+**macOS 终端**
+
+```bash
+pi install "$PWD"
+pi list
+```
+
+**Windows PowerShell**
+
+```powershell
+pi.cmd install (Get-Location).Path
+pi.cmd list
+```
+
+如果使用原生 `pi.exe`，上面的 `pi.cmd` 改为 `pi.exe`。Windows 标准安装使用本地命名管道，macOS 使用 Unix Socket。两者均无需 WSL。Windows 的 `CODEX_BIN` 可指向原生 `codex.exe` 或官方 npm 安装的 `codex.cmd`。后者通过 Node 直接运行相邻安装目录中的 `@openai/codex/bin/codex.js`。macOS 从 Finder 打开监控时也会为 Codex 补充当前 Node 可执行文件的目录。
+
+本地安装会引用当前目录，请保留它。重开 Pi 或执行 `/reload` 后，用 `/codex-jobs` 检查当前会话。卸载时在同一路径执行 `pi remove "$PWD"`。包含该插件的版本推送到 GitHub 后，也可以用 `pi install git:github.com/am391144374/codex-orchestrator` 安装远端版本。
+
+首次接入时，如果 Pi 的 `mcp.json` 已经配置了同名 MCP，建议停用该条目。原生扩展会阻止旧的 `mcp__codex_orchestrator__*` 调用，避免重复派发。AGY 继续使用自己的 MCP 与 Hooks。已有 Broker 需要先升级，详见下文。
+
+- 在 Pi 中输入“委派 Codex 的 research 角色只读调研当前仓库的启动入口，完成后总结”。扩展为 `codex_turn`、`codex_review` 自动绑定当前会话和目录，强制异步派发。等待期间只保留本地 Socket，不执行后台命令、不轮询、不调用模型。完成、失败或中断时以 `followUp` 通知原会话，Pi 空闲后继续推理。可用 `codex_result` 读取结果。
+- 可用 `codex_session` 管理合同、查看状态或中断任务，`codex_steer` 补充说明，`codex_models` 和只读的 `codex_config` 查询配置。Pi 不提供模型可直接调用的 `codex_reply`。Codex 发出的命令与文件审批请求均由 Pi 用户交互处理，AGY 的低风险自动批准开关仅适用于 AGY。实际是否发起审批仍由 Codex 角色的沙箱与审批策略决定。
+- 选择题、命令、文件、额外权限等请求会弹出原生对话框。取消选择会保留请求。`/codex-reply` 重新打开交互，`/codex-jobs` 显示最近任务并恢复等待。无交互界面时请在交互式 Pi 中恢复原会话。秘密输入问题不会通过普通文本框收集，无法继续时请中断任务。
+- 切换会话或退出只关闭本地订阅。恢复保存的原会话会重新连接未结束任务，并根据当前分支中的回执补发遗漏的结果。`--no-session` 无法跨进程恢复。Broker 异常退出时若返回 `DISPATCH_UNKNOWN`，请保留任务 ID 并核对结果，扩展不会自动重派。
+- 当前会话有 Codex 写任务运行时，Pi 的 `write`、`edit` 会被拦截。此保护不覆盖任意 Shell 命令或其他进程。已有 `/dev-flow` 和子代理的编排方式保持原样。
+
+### 从源码构建（开发时使用）
 
 ```bash
 git clone <your-repo-url> codex-orchestrator
@@ -51,7 +83,7 @@ pnpm install
 pnpm build
 ```
 
-### 2. 配置插件（可选自定义路径）
+### 在 Antigravity 中配置插件
 
 默认 `hooks.json` 与 `mcp_config.json` 已使用 `node`、`${PLUGIN_ROOT}` 和 `codex`（从 `PATH` 查找）。若你的 GUI 环境未包含 Node.js（如 nvm）或 Codex 所在目录，可将以下配置中的 `node` 和 `CODEX_BIN` 改为绝对路径：
 
@@ -72,11 +104,11 @@ pnpm build
 }
 ```
 
-### 3. 启用与使用
+### 启用 Antigravity 插件
 
 在 Antigravity 中加载插件后，可直接通过对话委派任务，或使用 `codex_session(action="enable")` / `codex_config` 管理启用状态与默认模型。建议先运行 `codex_models` 查看当前 Codex 环境可用模型，再用 `codex_config(action="set_role", ...)` 配置各角色模型。
 
-### 4. 打开 Codex Monitor
+### 打开 Codex Monitor
 
 在仓库根目录完成构建后，按需选择一个入口。
 
@@ -87,7 +119,7 @@ pnpm build
 | `pnpm desktop:mac` | 在 macOS 上生成 `desktop/target/release/Codex Monitor.app`。采用本地签名，运行时仍需本机 Node.js 22+ 和 Codex。 |
 | `pnpm desktop:win` | 构建 Windows x64 便携包，输出到 `desktop/target/<目标平台>/release/Codex-Monitor-windows-x64.zip`。 |
 
-插件模板已启用共享 Broker。旧安装需要先升级代码，在 MCP 的 `env` 中设置 `CODEX_ORCHESTRATOR_USE_BROKER=1` 并重新加载插件。客户端和 MCP 应使用同一用户、数据目录与 Codex 配置。启动器优先使用 `CODEX_ORCHESTRATOR_DATA_DIR` 或 `PLUGIN_DATA`，否则优先选择已存在的 `~/.gemini/antigravity-cli/plugin_data/codex-orchestrator`，最后回退到 `~/.codex-orchestrator-data`。如指定 Broker Socket，两端也需要保持一致。可用 `codex_session(action="status")` 返回的 `statePath` 核对数据目录。
+AGY 模板已启用共享 Broker，旧安装需在 MCP 的 `env` 设置 `CODEX_ORCHESTRATOR_USE_BROKER=1`。Pi 原生扩展默认使用 Broker。可用 `codex_session(action="status")` 返回的 `host`、`statePath` 核对宿主和数据目录。若设置自定义 Socket，请确保各入口一致。
 
 - 第一个调用方启动 Broker，后续窗口共用。仅首次打开面板时监听 `127.0.0.1` 的随机端口，通过本地 IPC 取得访问凭据。请从启动器打开，避免分享启动链接。关闭窗口不会中断任务。升级前等待任务结束并正常停止旧 Broker。
 - 任务监控通过 SSE 接收当前 Broker 的事件。仅展示命令类别、文件名、计划步骤状态和用量等摘要，隐藏原始参数、提示词和消息正文。每个任务最多显示 60 条最近动态，重启后只从快照恢复历史结果摘要。独立 MCP 的在途任务不会被接管。
@@ -122,7 +154,7 @@ MCP 可通过 `codex_models` 查看 `serviceTiers`。角色配置示例为 `code
 
 在 Windows 上从源码打包需要 Rust MSVC x64、Visual Studio C++ 构建工具、Windows SDK 和系统 tar。安装项目依赖后运行 `pnpm desktop:win`。macOS 交叉打包需要 Rust 的 `x86_64-pc-windows-gnu` 目标、cargo-zigbuild、Zig、LLVM 工具和 bsdtar。GNU 包附带 WebView2Loader.dll，MSVC 静态链接加载器。打包后运行 `pnpm test:desktop:win` 可核对 PE 架构，并在隔离目录使用包内 Node 脚本验证面板、模拟派发和结果读取。
 
-### 5. 配置开发流程
+### 配置开发流程
 
 在「开发流程」中选择固定模式或按难度自动选择。可新增、复制、重命名、删除自定义模式，修改难度映射后点击「保存流程」。默认关闭，保留原委派方式。开启后，开发任务必须通过 `codex_session(action="set_contract")` 登记。AGY 按返回的流程派发各阶段，Broker 负责校验阶段、模型绑定和轮数。面板显示任务采用的模式、当前阶段和已用次数。
 
@@ -133,7 +165,7 @@ MCP 可通过 `codex_models` 查看 `serviceTiers`。角色配置示例为 `code
 | 复杂 | 先调研再开发 | 是 | 3 | 2 |
 
 - 自动选择优先使用 `risk_tier`。未指定时，本地根据目标、预期范围和验收项估算。权限、迁移、并发等高风险关键词或范围、验收项任一达到 5 项时按复杂处理。单个 md、txt、rst 文档且验收项不超过 2 项的低风险修改可判为简单，其余默认常规。无需额外模型请求。
-- 可为调研、开发、审查、修复分别指定模型，留空时沿用分级路由和角色默认值。流程按角色与模型复用独立线程。切换模型时 AGY 需要提供必要上下文。
+- 可为调研、开发、审查、修复分别指定模型，留空时沿用分级路由和角色默认值。流程按角色与模型复用独立线程。切换模型时宿主需要提供必要上下文。
 - 关闭审查对应 `maxReviews=0`，验收证据仍须有效。开启后初审和复审均计数，修复前需要留出一次复审。每次派发修复算一轮，重复请求和派发前被拒的作业不重复计数。达到上限仍有未解决项时停下处理。阻断项裁决仍需用户确认。
 - `codex_config(action="get")` 返回 `config.workflows`。使用 `set_workflows` 一次保存 `selection`（off、auto 或模式 ID）、`byTier` 和 `profiles`。登记时可指定 `workflow_id` 覆盖选择。每个合同版本固定所选模板和难度，`codex_session(action="status")` 的 `managed.workflow` 返回该版本的配置、已用轮数及下一步建议。
 
@@ -149,7 +181,7 @@ MCP 可通过 `codex_models` 查看 `serviceTiers`。角色配置示例为 `code
 
 ## MCP 工具一览
 
-除全局工具 `codex_models` 与 `codex_config` 外，其余工具均需显式传入当前会话的 `conversation_id`（`PreToolUse` Hook 也会在宿主提供上下文时自动补全或校正）。
+AGY 的 MCP 调用中，除全局工具 `codex_models` 与 `codex_config` 外，其余工具均需显式传入当前会话的 `conversation_id`（`PreToolUse` Hook 也会在宿主提供上下文时自动补全或校正）。
 
 | 工具 | 作用 |
 | :--- | :--- |
@@ -188,15 +220,32 @@ MCP 可通过 `codex_models` 查看 `serviceTiers`。角色配置示例为 `code
 
 ## 配置与环境变量
 
-数据目录按以下优先级解析，内部存放 `config.json` 与 `state.json`：
+AGY、Pi、桌面端和独立运行的 `node dist/broker.js` 使用相同的目录选择规则。`config.json` 存放共享配置，`state.json` 记录任务、合同与线程绑定，`outputs/` 保存长文本副本。
 
-1. `CODEX_ORCHESTRATOR_DATA_DIR`
-2. `PLUGIN_DATA`
-3. `~/.codex-orchestrator-data`（默认）
+1. 显式设置的 `CODEX_ORCHESTRATOR_DATA_DIR` 优先，其次是指向自定义路径的 `PLUGIN_DATA`。如需覆盖，请为所有入口设置相同目录。
+2. 依次查找已有配置、状态、Broker Socket 或状态锁的 `~/.codex-orchestrator/`、`~/.gemini/antigravity-cli/plugin_data/codex-orchestrator/`、`~/.codex-orchestrator-data/`。AGY 自动注入的标准 `PLUGIN_DATA` 路径同样遵循此顺序。
+3. 全新安装在 macOS 默认使用 `~/.codex-orchestrator/`，Windows 默认使用 `%USERPROFILE%\.codex-orchestrator\`。启动时不移动旧数据。多个历史目录不会自动合并。
+
+AGY 保留原会话 ID，Pi 使用 `pi:<sessionId>`。`pi:` 前缀由 Pi 保留。线程绑定、合同、审批、结果与幂等请求按会话隔离。监控面板与模型配置由同一操作系统用户共享。宿主标签用于路由，无法防御具有同一用户文件和 Socket 访问权限的其他进程。
+
+### 升级与可选离线迁移
+
+Pi 在派发前核对 Broker 的宿主能力和数据目录。如果已有旧版 Broker，请先等待所有任务结束，关闭旧客户端，正常停止旧 Broker，并升级共用该目录的 AGY 和客户端。下一次从新版 Pi、AGY 或监控面板发起调用时自动启动新版 Broker。首个启动方的 Codex 路径与环境会被共用。
+
+需要迁到独立目录时，先备份所有旧目录，确认没有运行中的宿主、Broker 或单独的 MCP，再在仓库根目录选择一个来源。
+
+```bash
+pnpm migrate:data --from agy           # 只预览
+pnpm migrate:data --from agy --apply   # 来源也可选 legacy
+```
+
+`agy` 表示 AGY 标准目录，`legacy` 表示 `~/.codex-orchestrator-data/`。脚本校验并复制配置、状态文件，保留原始 ID、线程绑定和原目录。不会把旧 MCP 的无前缀会话猜测为某个新 Pi 会话。运行中的 Broker、未结束任务、未处理交互、待提交绑定、已有目标目录或自定义路径覆盖会阻止执行。长文本副本保留在原位置，可通过 `codex_result(full=true)` 重新读取持久化结果。回滚时先停止所有写入，备份新目录，再将各入口的 `CODEX_ORCHESTRATOR_DATA_DIR` 指回旧目录。迁移后的新增任务只保存在新目录。
+
+### 环境变量
 
 | 环境变量 | 说明 |
 | :--- | :--- |
-| `CODEX_BIN` | Codex 可执行文件路径（默认 `/usr/local/bin/codex`）。 |
+| `CODEX_BIN` | Codex 可执行文件路径。Unix 优先 `/usr/local/bin/codex`，缺失时使用 PATH 中的 `codex`，Windows 使用 `codex.exe`。 |
 | `CODEX_APP_SERVER_CMD` | 覆盖启动 App Server 的命令（默认读取 `CODEX_BIN`）。 |
 | `CODEX_APP_SERVER_ARGS` | JSON 数组格式，自定义传递给 App Server 的启动参数。 |
 | `CODEX_ORCHESTRATOR_DATA_DIR` | 自定义状态与配置存储目录。 |
@@ -215,6 +264,9 @@ agy plugin validate .
 ```
 
 - **离线回归测试（`npm test`）**：完全离线运行，基于 `scripts/mock-app-server.mjs` 与临时工作区执行，涵盖 Hooks、审批交互、存储与传输故障恢复、收敛规则、受管验收、多任务/Broker 以及 12 组可靠性测试，不产生任何上游 API 请求。
+- `pnpm test:compat` 在当前操作系统上测试 CLI 启动、跨宿主任务、真实 Pi 安装、监控和工作流。`pnpm test:platform` 同时覆盖两种系统的路径解析，并用当前平台的 IPC 机制执行任务。Windows 测试还会创建目录联接和模拟 npm 启动器。可设置 `PI_BIN` 指向 Pi 的 CLI JavaScript 入口。
+- GitHub 的 `Pi and desktop compatibility` 工作流仅手动触发，分别在 macOS ARM64 和 Windows x64 上运行 `test:compat` 并构建对应的桌面包。Windows 包还会解压验证。此检查不包含桌面窗口交互或真实上游推理。
+- `pnpm test:pi` 验证多宿主隔离、离线迁移、审批与恢复。`pnpm test:pi:install` 另需本机 Pi CLI，在临时目录用真实 `pi install` 和 RPC 测试跨进程恢复及回执去重，两个模型端均使用本地模拟服务。
 - **手动真机 E2E（可选）**：仅限手动发布前验证，需显式开启 `--allow-live` 或 `CODEX_ORCHESTRATOR_ALLOW_LIVE=1`：
 
 ```bash

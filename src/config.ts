@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync,
+  closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
   realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -111,7 +111,7 @@ export function clampTurnTimeoutSec(requested: number | undefined, fallback: num
 }
 
 export const DEFAULT_CONFIG: OrchestratorConfig = {
-  codexBin: process.platform === "win32" ? "codex.exe" : "/usr/local/bin/codex",
+  codexBin: process.platform === "win32" ? "codex.exe" : existsSync("/usr/local/bin/codex") ? "/usr/local/bin/codex" : "codex",
   defaultEnabled: true,
   enabledWorkspaces: [],
   defaultTurnTimeoutSec: 60,
@@ -148,14 +148,39 @@ export const DEFAULT_CONFIG: OrchestratorConfig = {
   experimental: structuredClone(DEFAULT_EXPERIMENTAL_CONFIG),
 };
 
-export function resolveDataDir(ensureExists = false): string {
-  const dir =
-    process.env.CODEX_ORCHESTRATOR_DATA_DIR ||
-    process.env.PLUGIN_DATA ||
-    path.join(os.homedir(), ".codex-orchestrator-data");
-  if (ensureExists) {
-    mkdirSync(dir, { recursive: true });
+// Keep legacy AGY IDs byte-for-byte so contracts, wait handles and request hashes remain valid.
+export type Host = "agy" | "pi";
+export function conversationHost(id: string): Host {
+  return id.startsWith("pi:") ? "pi" : "agy";
+}
+
+export function piConversationId(sessionId: string): string {
+  if (!sessionId?.trim() || sessionId.trim() !== sessionId || sessionId === "default") throw new Error("Invalid Pi session ID");
+  return "pi:" + sessionId;
+}
+
+export function dataLocations(home = os.homedir()) {
+  return {
+    shared: path.join(home, ".codex-orchestrator"),
+    agy: path.join(home, ".gemini", "antigravity-cli", "plugin_data", "codex-orchestrator"),
+    legacy: path.join(home, ".codex-orchestrator-data"),
+  };
+}
+
+// Resolve identically in the CLI, desktop, hooks, Pi and the detached Broker. Never copy live data on startup.
+export function defaultDataDir(home = os.homedir(), env = process.env): string {
+  const { shared, agy, legacy } = dataLocations(home);
+  if (env.CODEX_ORCHESTRATOR_DATA_DIR) return path.resolve(env.CODEX_ORCHESTRATOR_DATA_DIR);
+  if (env.PLUGIN_DATA && path.relative(agy, path.resolve(env.PLUGIN_DATA)) !== "") return path.resolve(env.PLUGIN_DATA);
+  for (const dir of [shared, agy, legacy]) {
+    if (["config.json", "state.json", "broker.sock", "state.lock"].some(file => existsSync(path.join(dir, file)))) return dir;
   }
+  return shared;
+}
+
+export function resolveDataDir(ensureExists = false): string {
+  const dir = defaultDataDir();
+  if (ensureExists) mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
 }
 
@@ -285,7 +310,9 @@ function readJson(filePath: string): unknown {
   let fd: number;
   try {
     // A symlink is not a fresh snapshot, and a named pipe must never block a read.
-    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    // Windows does not expose POSIX O_NOFOLLOW. Reject redirected snapshots explicitly.
+    if (process.platform === "win32" && !lstatSync(filePath).isFile()) invalidFile(filePath, "storage file type");
+    fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw new OrchestratorError("STORAGE_UNAVAILABLE", "Cannot open " + filePath + " (" + (error as NodeJS.ErrnoException).code + ")");
@@ -293,6 +320,7 @@ function readJson(filePath: string): unknown {
   let data: string;
   try {
     if (!fstatSync(fd).isFile()) invalidFile(filePath, "storage file type");
+    if (process.platform === "win32" && !lstatSync(filePath).isFile()) invalidFile(filePath, "storage file type");
     data = readFileSync(fd, "utf8");
   } catch (error) {
     if (error instanceof OrchestratorError) throw error;
@@ -301,7 +329,8 @@ function readJson(filePath: string): unknown {
     closeSync(fd);
   }
   try {
-    return JSON.parse(data) as unknown;
+    // Windows PowerShell 5.1 writes a BOM with -Encoding UTF8.
+    return JSON.parse(data.charCodeAt(0) === 0xfeff ? data.slice(1) : data) as unknown;
   } catch {
     throw new OrchestratorError("STORAGE_UNAVAILABLE", "Malformed JSON in " + filePath);
   }
@@ -485,6 +514,7 @@ function validJob(id: string, value: unknown): boolean {
       !oneOf(value.phase, ["preparing", "starting", "running", "cancelling", "unknown", "terminal", "rejected"])) return false;
   if (!validWritableCwds(value.writableCwds) ||
       (value.workspaceScopeUnresolved !== undefined && typeof value.workspaceScopeUnresolved !== "boolean")) return false;
+  if (value.host !== undefined && value.host !== conversationHost(value.conversationId)) return false;
   if (value.requestId !== undefined && !nonempty(value.requestId)) return false;
   if (value.acceptedSeq !== undefined && !positiveInteger(value.acceptedSeq)) return false;
   if (value.attemptId !== undefined && !nonempty(value.attemptId)) return false;

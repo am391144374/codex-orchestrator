@@ -91,6 +91,7 @@ function tryGit(cwd, args) {
     try {
         return execFileSync("git", args, {
             cwd,
+            windowsHide: true,
             stdio: ["ignore", "pipe", "ignore"],
             encoding: "utf8",
             maxBuffer: 8 * 1024 * 1024,

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
-import { isRecord, loadConfig } from "./config.js";
+import { conversationHost, isRecord, loadConfig } from "./config.js";
 import { jobs } from "./job-store.js";
 import { handleToolCall } from "./mcp-server.js";
 import { DEFAULT_WORKFLOWS } from "./workflow.js";
@@ -17,6 +17,7 @@ const tiers = ["simple", "normal", "complex"];
 function card(job) {
     const result = job.result;
     return {
+        host: job.host ?? conversationHost(job.conversationId),
         tier: job.workflow?.tier, workflow: job.workflow, serviceTier: job.serviceTier, id: job.jobId, project: path.basename(job.canonicalCwd), role: job.role,
         created: job.createdAt, updated: "", status: result?.status ?? (job.failure ? job.phase : "unknown"),
         model: result?.model, effort: result?.reasoningEffort, usage: result?.usage,

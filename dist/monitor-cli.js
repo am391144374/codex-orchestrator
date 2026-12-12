@@ -1,16 +1,10 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { promisify } from "node:util";
 import { brokerRequest, ensureBroker } from "./broker-client.js";
 import { resolveBrokerSocketPath } from "./broker.js";
 import { isRecord } from "./config.js";
 async function main() {
-    const agy = path.join(os.homedir(), ".gemini", "antigravity-cli", "plugin_data", "codex-orchestrator");
-    if (!process.env.CODEX_ORCHESTRATOR_DATA_DIR && !process.env.PLUGIN_DATA && existsSync(agy))
-        process.env.PLUGIN_DATA = agy;
     const socket = resolveBrokerSocketPath();
     await ensureBroker(socket);
     const reply = await brokerRequest(socket, "monitor/open", {}, 5000);

@@ -9,12 +9,12 @@ import { compactTurnResult } from "./job-events.js";
 import { JobStore, jobs, storageError, storedError, type StoredJob } from "./job-store.js";
 import { waitEndpoint, waitError, type WaitOutcome } from "./wait-socket.js";
 
-async function receive(job: StoredJob, signal: AbortSignal): Promise<WaitOutcome> {
+async function receive(job: StoredJob, signal: AbortSignal, afterInteraction?: string): Promise<WaitOutcome> {
   const { jobId, conversationId, owner: { instanceId } } = job;
   const socket = net.createConnection({ path: waitEndpoint(instanceId), signal });
   try {
     socket.setEncoding("utf8");
-    socket.once("connect", () => socket.write(JSON.stringify({ jobId, conversationId, instanceId }) + "\n"));
+    socket.once("connect", () => socket.write(JSON.stringify({ jobId, conversationId, instanceId, afterInteraction }) + "\n"));
     let response = "";
     for await (const chunk of socket) response += chunk;
     const reply: unknown = JSON.parse(response);
@@ -27,7 +27,8 @@ async function receive(job: StoredJob, signal: AbortSignal): Promise<WaitOutcome
   }
 }
 
-async function waitForJob(jobId: string, conversationId: string, signal: AbortSignal): Promise<WaitOutcome> {
+export async function waitForJob(jobId: string, conversationId: string, signal: AbortSignal, afterInteraction?: string): Promise<WaitOutcome> {
+  signal.throwIfAborted();
   const store = new JobStore();
   // Read once to locate the owner, then only on disconnect or an explicit timeout.
   // One reconnect covers transient disconnects without turning failures into a polling loop.
@@ -45,7 +46,7 @@ async function waitForJob(jobId: string, conversationId: string, signal: AbortSi
     if (signal.aborted) return signal.reason;
     if (attempt === 2 || !isProcessAlive(job.owner.pid)) break;
     try {
-      return await receive(job, signal);
+      return await receive(job, signal, afterInteraction);
     } catch (error) {
       if (signal.aborted && signal.reason.exitCode !== 0) return signal.reason;
       failure = (error as NodeJS.ErrnoException).code ?? "Connection closed without a valid response";
@@ -91,7 +92,15 @@ async function main(): Promise<void> {
   process.exitCode = outcome.exitCode;
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+function isDirectRun(): boolean {
+  try {
+    return !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectRun()) {
   void main().catch((error) => {
     process.stderr.write(String(error) + "\n");
     process.exitCode = 1;

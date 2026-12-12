@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { OrchestratorError } from "./app-server-transport.js";
@@ -13,7 +13,7 @@ export function clampTurnTimeoutSec(requested, fallback) {
     return Math.min(MAX_TURN_SLICE_TIMEOUT_SEC, Math.max(1, Math.floor(raw)));
 }
 export const DEFAULT_CONFIG = {
-    codexBin: process.platform === "win32" ? "codex.exe" : "/usr/local/bin/codex",
+    codexBin: process.platform === "win32" ? "codex.exe" : existsSync("/usr/local/bin/codex") ? "/usr/local/bin/codex" : "codex",
     defaultEnabled: true,
     enabledWorkspaces: [],
     defaultTurnTimeoutSec: 60,
@@ -49,13 +49,38 @@ export const DEFAULT_CONFIG = {
     ],
     experimental: structuredClone(DEFAULT_EXPERIMENTAL_CONFIG),
 };
-export function resolveDataDir(ensureExists = false) {
-    const dir = process.env.CODEX_ORCHESTRATOR_DATA_DIR ||
-        process.env.PLUGIN_DATA ||
-        path.join(os.homedir(), ".codex-orchestrator-data");
-    if (ensureExists) {
-        mkdirSync(dir, { recursive: true });
+export function conversationHost(id) {
+    return id.startsWith("pi:") ? "pi" : "agy";
+}
+export function piConversationId(sessionId) {
+    if (!sessionId?.trim() || sessionId.trim() !== sessionId || sessionId === "default")
+        throw new Error("Invalid Pi session ID");
+    return "pi:" + sessionId;
+}
+export function dataLocations(home = os.homedir()) {
+    return {
+        shared: path.join(home, ".codex-orchestrator"),
+        agy: path.join(home, ".gemini", "antigravity-cli", "plugin_data", "codex-orchestrator"),
+        legacy: path.join(home, ".codex-orchestrator-data"),
+    };
+}
+// Resolve identically in the CLI, desktop, hooks, Pi and the detached Broker. Never copy live data on startup.
+export function defaultDataDir(home = os.homedir(), env = process.env) {
+    const { shared, agy, legacy } = dataLocations(home);
+    if (env.CODEX_ORCHESTRATOR_DATA_DIR)
+        return path.resolve(env.CODEX_ORCHESTRATOR_DATA_DIR);
+    if (env.PLUGIN_DATA && path.relative(agy, path.resolve(env.PLUGIN_DATA)) !== "")
+        return path.resolve(env.PLUGIN_DATA);
+    for (const dir of [shared, agy, legacy]) {
+        if (["config.json", "state.json", "broker.sock", "state.lock"].some(file => existsSync(path.join(dir, file))))
+            return dir;
     }
+    return shared;
+}
+export function resolveDataDir(ensureExists = false) {
+    const dir = defaultDataDir();
+    if (ensureExists)
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
     return dir;
 }
 export function getConfigPath() {
@@ -180,7 +205,10 @@ function readJson(filePath) {
     let fd;
     try {
         // A symlink is not a fresh snapshot, and a named pipe must never block a read.
-        fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        // Windows does not expose POSIX O_NOFOLLOW. Reject redirected snapshots explicitly.
+        if (process.platform === "win32" && !lstatSync(filePath).isFile())
+            invalidFile(filePath, "storage file type");
+        fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     }
     catch (error) {
         if (error.code === "ENOENT")
@@ -190,6 +218,8 @@ function readJson(filePath) {
     let data;
     try {
         if (!fstatSync(fd).isFile())
+            invalidFile(filePath, "storage file type");
+        if (process.platform === "win32" && !lstatSync(filePath).isFile())
             invalidFile(filePath, "storage file type");
         data = readFileSync(fd, "utf8");
     }
@@ -202,7 +232,8 @@ function readJson(filePath) {
         closeSync(fd);
     }
     try {
-        return JSON.parse(data);
+        // Windows PowerShell 5.1 writes a BOM with -Encoding UTF8.
+        return JSON.parse(data.charCodeAt(0) === 0xfeff ? data.slice(1) : data);
     }
     catch {
         throw new OrchestratorError("STORAGE_UNAVAILABLE", "Malformed JSON in " + filePath);
@@ -395,6 +426,8 @@ function validJob(id, value) {
         return false;
     if (!validWritableCwds(value.writableCwds) ||
         (value.workspaceScopeUnresolved !== undefined && typeof value.workspaceScopeUnresolved !== "boolean"))
+        return false;
+    if (value.host !== undefined && value.host !== conversationHost(value.conversationId))
         return false;
     if (value.requestId !== undefined && !nonempty(value.requestId))
         return false;

@@ -46,6 +46,7 @@ import {
   getConfigPath,
   getOrCreateConversation,
   getStatePath,
+  conversationHost, type Host,
   isCodexEnabled,
   loadConfig,
   type SandboxMode,
@@ -54,7 +55,7 @@ import {
 
 const serverClient = new CodexAppServerClient();
 
-const TOOLS = [
+export const TOOLS = [
   {
     name: "codex_turn",
     description:
@@ -411,10 +412,13 @@ async function resolveModelIdCaseInsensitive(requestedModel: string, client: Cod
   return { resolved: requestedModel, matchedFromCatalog: false };
 }
 
-export async function handleToolCall(name: string, args: Record<string, unknown>, client = serverClient): Promise<unknown> {
+export async function handleToolCall(name: string, args: Record<string, unknown>, client = serverClient, host: Host = "agy"): Promise<unknown> {
   const schema = TOOLS.find((tool) => tool.name === name)?.inputSchema;
   if (!schema) throw new Error("Unknown tool: " + name);
   const conversationId = Object.hasOwn(schema.properties, "conversation_id") ? explicitConversationId(args) : undefined;
+  if (conversationId && conversationHost(conversationId) !== host) {
+    throw new OrchestratorError("INVALID_IDENTITY", "Conversation belongs to a different host");
+  }
   if (name === "codex_session" && args.action !== "fork" && args.action !== "attach") {
     await client.flushRecovery(conversationId);
   }
@@ -537,7 +541,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
       );
       const managed = ownValue(state.managed, sessionId);
       return {
-        conversationId: sessionId,
+        conversationId: sessionId, host,
         enabled: isCodexEnabled(sessionId, cwd ? [cwd] : [], cwd, config, state),
         explicitEnabled: conv?.enabled ?? null,
         cwd: conv?.cwd ?? null,

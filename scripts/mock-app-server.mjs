@@ -192,6 +192,8 @@ function startTurn({ id, method, params }, mode) {
         const selected = reply?.answers?.plan_choice?.answers?.[0] || "NONE";
         send(...complete(turn, { text: `USER_SELECTED:${selected}`, usage: [1200, 960, 40] }));
       });
+    } else if (turn.text.includes("TRIGGER_FAILED_TURN")) {
+      send(...complete(turn, { text: "failed fixture", status: "failed" }));
     } else if (turn.text.includes("TRIGGER_SLOW_TURN")) {
       setTimeout(() => send(...complete(turn, { text: "SLOW_TURN_DONE", usage: [1500, 1200, 60] })), 1500);
     } else {

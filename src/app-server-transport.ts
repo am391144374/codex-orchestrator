@@ -1,6 +1,6 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
 import path from "node:path";
+import { resolveCodexLaunch } from "./codex-launch.js";
 import { type OrchestratorConfig } from "./config.js";
 import type { ClientNotification } from "./protocol/ClientNotification.js";
 import type { InitializeParams } from "./protocol/InitializeParams.js";
@@ -136,7 +136,7 @@ export class AppServerTransport {
     private readonly onMessage: (message: ServerMessage) => void,
     private readonly onLoss: (error: OrchestratorError) => void,
   ) {
-    let command = process.env.CODEX_APP_SERVER_CMD || config.codexBin;
+    const command = process.env.CODEX_APP_SERVER_CMD || config.codexBin;
     let args = ["app-server", "--listen", "stdio://"];
     try {
       const override = JSON.parse(process.env.CODEX_APP_SERVER_ARGS || "null");
@@ -144,25 +144,14 @@ export class AppServerTransport {
     } catch {
       // Keep the default invocation for an invalid override.
     }
-    let entry: string | undefined;
-    // npm on Windows installs a .cmd shim. Run its official Node entry point without a shell.
-    if (process.platform === "win32" && /^(codex|codex\.exe|codex\.cmd)$/i.test(command)) {
-      for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
-        if (!path.isAbsolute(directory)) continue;
-        const exe = path.join(directory, "codex.exe");
-        if (existsSync(exe)) { command = exe; break; }
-        const cli = path.join(directory, "node_modules", "@openai", "codex", "bin", "codex.js");
-        if (existsSync(cli) && existsSync(path.join(directory, "codex.cmd"))) {
-          command = process.execPath;
-          entry = cli;
-          args.unshift(cli);
-          break;
-        }
-      }
-    }
-    this.executable = entry ?? (path.isAbsolute(command) ? command : (process.env.PATH ?? "").split(path.delimiter)
-      .filter(dir => path.isAbsolute(dir)).map(dir => path.join(dir, command)).find(file => existsSync(file)) ?? command);
-    this.child = spawn(command, args, { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    const launch = resolveCodexLaunch(command);
+    this.executable = launch.executable;
+    // Finder launches may omit Node from PATH even when the desktop launcher
+    // found it by absolute path. The npm codex entry uses /usr/bin/env node.
+    const env = process.platform === "darwin"
+      ? { ...process.env, PATH: [path.dirname(process.execPath), process.env.PATH || "/usr/bin:/bin"].join(path.delimiter) }
+      : process.env;
+    this.child = spawn(launch.command, [...launch.prefix, ...args], { env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     this.child.on("error", (error) => this.lost(error.message));
     this.child.once("exit", (code, signal) => this.drainOutput("App Server exited (" + (signal ?? code) + ")"));
     this.child.once("close", () => this.lost("App Server closed"));

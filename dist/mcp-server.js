@@ -13,9 +13,9 @@ import { pruneOldOutputs } from "./job-events.js";
 import { DEFAULT_EXPERIMENTAL_CONFIG, isServiceTier } from "./model-router.js";
 import { listTasksSummary, parseRiskTier, parseTaskPhase, switchActiveTask, syncTaskOnSetContract, transitionTaskPhase, VALID_RISK_TIERS, } from "./task-manager.js";
 import { captureWorkspaceSnapshot, checkWorkspaceDiff } from "./workspace-scope.js";
-import { answerableInteractions, canonicalWorkspace, isApprovalPolicy, isRecord, isSandboxMode, ownValue, pruneDeadPendingInteractions, getConfigPath, getOrCreateConversation, getStatePath, isCodexEnabled, loadConfig, saveConfig, } from "./config.js";
+import { answerableInteractions, canonicalWorkspace, isApprovalPolicy, isRecord, isSandboxMode, ownValue, pruneDeadPendingInteractions, getConfigPath, getOrCreateConversation, getStatePath, conversationHost, isCodexEnabled, loadConfig, saveConfig, } from "./config.js";
 const serverClient = new CodexAppServerClient();
-const TOOLS = [
+export const TOOLS = [
     {
         name: "codex_turn",
         description: "Send a prompt to the persistent Codex thread for a role (default: dev). Preserves threadId across turns for maximum prompt-cache reuse. Returns completed summary + cache metrics, or awaiting_interaction when user approval/choice is needed, or running if timeout_sec elapsed.",
@@ -347,11 +347,14 @@ async function resolveModelIdCaseInsensitive(requestedModel, client) {
     }
     return { resolved: requestedModel, matchedFromCatalog: false };
 }
-export async function handleToolCall(name, args, client = serverClient) {
+export async function handleToolCall(name, args, client = serverClient, host = "agy") {
     const schema = TOOLS.find((tool) => tool.name === name)?.inputSchema;
     if (!schema)
         throw new Error("Unknown tool: " + name);
     const conversationId = Object.hasOwn(schema.properties, "conversation_id") ? explicitConversationId(args) : undefined;
+    if (conversationId && conversationHost(conversationId) !== host) {
+        throw new OrchestratorError("INVALID_IDENTITY", "Conversation belongs to a different host");
+    }
     if (name === "codex_session" && args.action !== "fork" && args.action !== "attach") {
         await client.flushRecovery(conversationId);
     }
@@ -465,7 +468,7 @@ export async function handleToolCall(name, args, client = serverClient) {
             }));
             const managed = ownValue(state.managed, sessionId);
             return {
-                conversationId: sessionId,
+                conversationId: sessionId, host,
                 enabled: isCodexEnabled(sessionId, cwd ? [cwd] : [], cwd, config, state),
                 explicitEnabled: conv?.enabled ?? null,
                 cwd: conv?.cwd ?? null,

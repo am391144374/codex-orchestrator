@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, renameSync, unlinkSync, writeFileSync, } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { resolveDataDir } from "./config.js";
 export const COMPACT_MESSAGE_CHARS = 3_000;
@@ -11,10 +10,7 @@ export function resolveOutputDir() {
     const override = process.env.CODEX_ORCHESTRATOR_EVENT_DIR?.trim();
     if (override)
         return override;
-    if (process.platform === "win32")
-        return path.join(os.tmpdir(), "codex-orchestrator-events");
-    const uid = typeof process.getuid === "function" ? process.getuid() : "user";
-    return `/tmp/codex-orchestrator-events-${uid}`;
+    return path.join(resolveDataDir(), "outputs");
 }
 function assertSafeOutputDir(dir) {
     const stat = lstatSync(dir);
@@ -143,7 +139,7 @@ export function shellQuoteArg(arg) {
 }
 export function buildWaitCommand(input) {
     return [
-        "node", shellQuoteArg(input.scriptPath),
+        process.platform === "win32" ? "node" : shellQuoteArg(process.execPath), shellQuoteArg(input.scriptPath),
         "--job", shellQuoteArg(input.jobId),
         "--conversation", shellQuoteArg(input.conversationId),
         "--data-dir", shellQuoteArg(path.resolve(resolveDataDir())),

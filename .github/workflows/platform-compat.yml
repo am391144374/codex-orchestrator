@@ -1,0 +1,39 @@
+name: Pi and desktop compatibility
+
+# Manual only. Run in disposable native environments, without model credentials.
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: windows-2022
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19.0'
+          architecture: ${{ matrix.arch }}
+      - run: npm install --global --ignore-scripts pnpm@10 @earendil-works/pi-coding-agent@1.7.0
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm test:compat
+      - if: runner.os == 'macOS'
+        run: pnpm desktop:mac
+      - if: runner.os == 'Windows'
+        run: pnpm desktop:win
+      - if: runner.os == 'Windows'
+        run: pnpm test:desktop:win

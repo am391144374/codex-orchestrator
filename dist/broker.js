@@ -11,15 +11,26 @@ import { isRecord, resolveDataDir } from "./config.js";
 import { pruneOldOutputs } from "./job-events.js";
 import { handleToolCall } from "./mcp-server.js";
 import { createMonitor } from "./monitor.js";
+import { waitEndpoint } from "./wait-socket.js";
+export function windowsBrokerPipe(data) {
+    const normalized = path.win32.normalize(data).toLowerCase();
+    const tag = createHash("sha256").update(normalized).digest("hex").slice(0, 32);
+    return "\\\\.\\pipe\\codex-orchestrator-broker-" + tag;
+}
 export function resolveBrokerSocketPath() {
     const explicit = process.env.CODEX_ORCHESTRATOR_BROKER_SOCKET?.trim();
     if (explicit)
         return explicit;
-    if (process.platform === "win32") {
-        const dataTag = createHash("sha256").update(realpathSync.native(resolveDataDir(true)).toLowerCase()).digest("hex").slice(0, 32);
-        return `\\\\.\\pipe\\codex-orchestrator-broker-${dataTag}`;
-    }
-    return path.join(resolveDataDir(true), "broker.sock");
+    const data = resolveDataDir(true);
+    const canonical = realpathSync.native(data);
+    if (process.platform === "win32")
+        return windowsBrokerPipe(canonical);
+    // Use the same endpoint for aliases, including /var and /private/var on macOS.
+    const socket = path.join(canonical, "broker.sock");
+    // Leave room for the longer temporary listener path on macOS (sun_path is 104 bytes).
+    if (Buffer.byteLength(socket) > 98)
+        return waitEndpoint("broker:" + canonical);
+    return socket;
 }
 export function attachBrokerStream(stream, client, onShutdown, openMonitor) {
     const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
@@ -46,7 +57,7 @@ export function attachBrokerStream(stream, client, onShutdown, openMonitor) {
         const method = typeof msg.method === "string" ? msg.method : "";
         const params = isRecord(msg.params) ? msg.params : {};
         if (method === "ping") {
-            send({ jsonrpc: "2.0", id, result: { ok: true, pid: process.pid } });
+            send({ jsonrpc: "2.0", id, result: { ok: true, pid: process.pid, hosts: ["agy", "pi"], dataDir: resolveDataDir() } });
             return;
         }
         if (method === "monitor/open" && openMonitor) {
@@ -59,9 +70,13 @@ export function attachBrokerStream(stream, client, onShutdown, openMonitor) {
             return;
         }
         if (method === "tools/call") {
+            if (params.host !== undefined && params.host !== "pi" && params.host !== "agy") {
+                send({ jsonrpc: "2.0", id, error: { code: -32602, message: "Unknown host" } });
+                return;
+            }
             const toolName = String(params.name || "");
             const toolArgs = isRecord(params.arguments) ? params.arguments : {};
-            void handleToolCall(toolName, toolArgs, client)
+            void handleToolCall(toolName, toolArgs, client, params.host === "pi" ? "pi" : "agy")
                 .then((result) => {
                 send({ jsonrpc: "2.0", id, result: { isError: false, body: result } });
             })

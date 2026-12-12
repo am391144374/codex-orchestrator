@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import type { CodexAppServerClient, JobActivity } from "./app-server-client.js";
-import { isRecord, loadConfig, type TokenUsageSnapshot } from "./config.js";
+import { conversationHost, isRecord, loadConfig, type Host, type TokenUsageSnapshot } from "./config.js";
 import { jobs, type StoredJob } from "./job-store.js";
 import { handleToolCall } from "./mcp-server.js";
 
@@ -18,6 +18,7 @@ const done = new Set(["completed", "failed", "interrupted", "rejected", "unknown
 const legacyEfforts = ["none", "minimal", "low", "medium", "high", "xhigh"];
 const tiers = ["simple", "normal", "complex"];
 interface Card {
+  host: Host;
   workflow?: StoredJob["workflow"];
   serviceTier?: StoredJob["serviceTier"];
   id: string; project: string; role: string; created: string; updated: string; status: string;
@@ -30,6 +31,7 @@ interface Card {
 function card(job: StoredJob): Card {
   const result = job.result;
   return {
+    host: job.host ?? conversationHost(job.conversationId),
     tier: job.workflow?.tier, workflow: job.workflow, serviceTier: job.serviceTier, id: job.jobId, project: path.basename(job.canonicalCwd), role: job.role,
     created: job.createdAt, updated: "", status: result?.status ?? (job.failure ? job.phase : "unknown"),
     model: result?.model, effort: result?.reasoningEffort, usage: result?.usage,

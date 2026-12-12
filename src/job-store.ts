@@ -4,7 +4,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { TurnExecutionResult } from "./app-server-client.js";
 import { OrchestratorError } from "./app-server-transport.js";
-import { isProcessAlive, loadConfig, loadState, resolveDataDir, saveState, syncDirectory, type OrchestratorState, type RoleSlot } from "./config.js";
+import { isProcessAlive, loadConfig, loadState, resolveDataDir, saveState, syncDirectory, type Host, type OrchestratorState, type RoleSlot } from "./config.js";
 import type { ServiceTier } from "./model-router.js";
 import type { checkStage } from "./workflow.js";
 import type { ContractRef, JobPurpose } from "./convergence.js";
@@ -20,6 +20,7 @@ export interface SteerRequest {
 
 export interface StoredJob {
   jobId: string;
+  host?: Host;
   conversationId: string;
   role: string;
   canonicalCwd: string;

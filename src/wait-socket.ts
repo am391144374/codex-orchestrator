@@ -27,7 +27,7 @@ export function waitEndpoint(instanceId: string): string {
   return dir + "/" + tag + ".sock";
 }
 
-type WaitHandler = (conversationId: string, jobId: string, signal: AbortSignal) => Promise<unknown>;
+type WaitHandler = (conversationId: string, jobId: string, signal: AbortSignal, afterInteraction?: string) => Promise<unknown>;
 
 // A dedicated, read-only endpoint. One request and one response per connection.
 export async function startWaitServer(instanceId: string, wait: WaitHandler): Promise<() => void> {
@@ -51,11 +51,12 @@ export async function startWaitServer(instanceId: string, wait: WaitHandler): Pr
       try { request = JSON.parse(line); } catch { return socket.destroy(); }
       if (!isRecord(request) || request.instanceId !== instanceId ||
           typeof request.jobId !== "string" || typeof request.conversationId !== "string") return socket.destroy();
-      const { jobId, conversationId } = request;
+      const { jobId, conversationId, afterInteraction } = request;
+      if (afterInteraction !== undefined && typeof afterInteraction !== "string") return socket.destroy();
       const send = (outcome: WaitOutcome) => {
         if (!socket.destroyed) socket.end(JSON.stringify(outcome) + "\n");
       };
-      void wait(conversationId, jobId, controller.signal).then(
+      void wait(conversationId, jobId, controller.signal, afterInteraction).then(
         (payload) => send({ exitCode: 0, payload }),
         (error) => send(waitError(error instanceof OrchestratorError ? error :
           new OrchestratorError("WAIT_FAILED", String(error), false, true, jobId))),
