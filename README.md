@@ -2,6 +2,26 @@
 
 面向 **Antigravity（AGY）和 Pi** 的 Codex 任务管理工具。两种宿主可共用一个独立 Broker，通过持久化的 Codex App Server 线程执行调研、开发与审查。每个会话独立接收任务结果和审批请求。
 
+## 从 GitHub 安装 Pi 插件
+
+macOS Apple Silicon 和 Windows x64 共用同一份插件。请先安装 Git、Pi 和 Codex CLI，并运行 `codex login` 完成登录。Pi 1.7.0 需要 Node.js 22.19 或更新版本。安装插件无需安装 AGY、单独配置 MCP 或手动编译。
+
+**macOS 终端**
+
+```bash
+pi install git:github.com/am391144374/codex-orchestrator
+pi list
+```
+
+**Windows PowerShell**
+
+```powershell
+pi.cmd install git:github.com/am391144374/codex-orchestrator
+pi.cmd list
+```
+
+如果使用原生 `pi.exe`，将 `pi.cmd` 换成 `pi.exe`。安装后重新打开 Pi，或在当前会话执行 `/reload`。输入 `/codex-jobs`，看到当前会话的任务列表或未结束任务数，即表示插件已加载。
+
 ## 核心特性
 
 - **多角色持久线程**：内置 `dev`（实现）、`review`（只读独立审查）、`research`（只读调研）角色，各角色维护独立的 Codex Thread，避免调研、开发与审查互相污染上下文。
@@ -44,9 +64,9 @@ flowchart LR
 - 已安装并完成登录认证的 **Codex CLI**（支持 `codex app-server`）
 - **Pi** 或 **Antigravity**（IDE 或 CLI），可单独安装
 
-### 在 Pi 中安装
+### 从本地目录安装 Pi 插件（可选）
 
-Pi 1.7.0 需要 Node.js 22.19 或更新版本。macOS Apple Silicon 和 Windows x64 共用同一份 Pi 插件，桌面客户端按平台分别打包。仓库自带运行用的 `dist/`，无需安装 AGY、注册额外的 MCP 或先编译。进入含 `pi/index.js` 的仓库根目录后，按平台执行安装命令。
+如果已经从 GitHub 安装，请跳过此步。要使用本地源码，请进入包含 `pi/index.js` 和 `dist/` 的仓库根目录，按平台执行以下命令。
 
 **macOS 终端**
 
@@ -62,9 +82,11 @@ pi.cmd install (Get-Location).Path
 pi.cmd list
 ```
 
-如果使用原生 `pi.exe`，上面的 `pi.cmd` 改为 `pi.exe`。Windows 标准安装使用本地命名管道，macOS 使用 Unix Socket。两者均无需 WSL。Windows 的 `CODEX_BIN` 可指向原生 `codex.exe` 或官方 npm 安装的 `codex.cmd`。后者通过 Node 直接运行相邻安装目录中的 `@openai/codex/bin/codex.js`。macOS 从 Finder 打开监控时也会为 Codex 补充当前 Node 可执行文件的目录。
+本地安装会引用当前目录，请保留它。卸载时在同一目录执行 `pi remove "$PWD"`（macOS）或 `pi.cmd remove (Get-Location).Path`（Windows）。
 
-本地安装会引用当前目录，请保留它。重开 Pi 或执行 `/reload` 后，用 `/codex-jobs` 检查当前会话。卸载时在同一路径执行 `pi remove "$PWD"`。包含该插件的版本推送到 GitHub 后，也可以用 `pi install git:github.com/am391144374/codex-orchestrator` 安装远端版本。
+### 在 Pi 中使用
+
+Windows 使用本地命名管道，无需 WSL。`CODEX_BIN` 可指向原生 `codex.exe` 或官方 npm 安装的 `codex.cmd`。后者通过 Node 直接运行相邻安装目录中的 `@openai/codex/bin/codex.js`。macOS 使用 Unix Socket，从 Finder 打开监控时也会为 Codex 补充当前 Node 可执行文件的目录。
 
 首次接入时，如果 Pi 的 `mcp.json` 已经配置了同名 MCP，建议停用该条目。原生扩展会阻止旧的 `mcp__codex_orchestrator__*` 调用，避免重复派发。AGY 继续使用自己的 MCP 与 Hooks。已有 Broker 需要先升级，详见下文。
 
@@ -77,7 +99,7 @@ pi.cmd list
 ### 从源码构建（开发时使用）
 
 ```bash
-git clone <your-repo-url> codex-orchestrator
+git clone https://github.com/am391144374/codex-orchestrator.git
 cd codex-orchestrator
 pnpm install
 pnpm build
