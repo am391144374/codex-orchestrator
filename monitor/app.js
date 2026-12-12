@@ -206,17 +206,41 @@ function speedPicker(id, title, model, value, changed) {
   select.refresh();
   return select;
 }
+const legacyEfforts = ['none','minimal','low','medium','high','xhigh'];
+const effortCatalog = new Map();
+function effortPicker(title, model, initial, tier) {
+  const select = el('select',null,'effort');
+  select.setAttribute('aria-label',title + '推理强度');
+  let value = initial === null ? 'default' : initial ?? (tier ? '' : 'default');
+  select.refresh = () => {
+    const id = model.read();
+    const levels = id ? effortCatalog.get(id) : [...new Set([...effortCatalog.values()].flat())];
+    const supported = !id && !levels.length ? legacyEfforts : levels ?? legacyEfforts;
+    select.replaceChildren();
+    if (tier) select.add(option('继承角色',''));
+    select.add(option('模型默认','default'));
+    for (const level of supported) select.add(option(level,level));
+    const invalid = value && value !== 'default' && !supported.includes(value);
+    if (invalid) {
+      const previous = option(value + ' ⚠',value);
+      previous.disabled = true;
+      select.add(previous);
+    }
+    select.value = value;
+    select.setAttribute('aria-invalid',String(!!invalid));
+    select.title = invalid ? '模型目录未确认此强度，请重新读取模型或选择其他强度' :
+      !id ? '继承模型时，实际可用强度取决于角色和流程阶段' :
+      !levels ? '缺少模型能力信息，显示常用强度' : '使用模型目录公布的强度';
+  };
+  select.onchange = () => { value = select.value; select.refresh(); preview(); };
+  select.refresh();
+  return select;
+}
 function fields(name, title, data, tier) {
   const id = (tier ? 'tier-' : 'role-') + name;
-  const model = modelPicker(id + '-model',title,data.model,tier,() => { speed.refresh(); preview(); });
+  const model = modelPicker(id + '-model',title,data.model,tier,() => { speed.refresh(); effort.refresh(); preview(); });
   const speed = speedPicker(id + '-speed',title,model,data.serviceTier,preview);
-  const effort = el('select',null,'effort');
-  effort.setAttribute('aria-label',title + '推理强度');
-  if (tier) effort.add(option('继承角色',''));
-  if (tier || data.reasoningEffort == null) effort.add(option('模型默认','default'));
-  for (const level of ['none','minimal','low','medium','high','xhigh']) effort.add(option(level,level));
-  effort.value = data.reasoningEffort === null ? 'default' : data.reasoningEffort ?? (tier ? '' : 'default');
-  effort.onchange = preview;
+  const effort = effortPicker(title,model,data.reasoningEffort,tier);
   const row = group('row',group('rowName',glyph(name),el('strong',title)),model,effort,speed);
   row.id = id;
   return row;
@@ -248,20 +272,22 @@ function preview() {
   const model = t.model || r.model;
   const speed = t.serviceTier || r.serviceTier;
   const invalid = speed && speed !== 'default' && catalog.size && !catalog.get(model)?.includes(speed);
+  const unsupported = effort && effortCatalog.has(model) && !effortCatalog.get(model).includes(effort);
   $('resolved').textContent = [model || '未选择模型',effort || '模型默认',speeds[speed] || '继承线程'].join(' · ') +
-    (invalid ? '（模型未声明支持此速度）' : '');
+    (unsupported ? '（模型不支持此推理强度）' : '') + (invalid ? '（模型未声明支持此速度）' : '');
 }
 for (const id of ['previewRole','previewTier','adaptive']) $(id).onchange = preview;
 const validModel = id => /^[a-z0-9][a-z0-9._:/-]{0,127}$/i.test(id);
 const save = async changes => { config = await (await api('/settings',changes)).json(); };
 $('saveModels').onclick = async () => {
   if (modelBaseline !== modelSettings(config)) return toast('其他窗口已修改配置，请刷新后重试');
+  if ($('preferences').querySelector('.effort[aria-invalid=true]')) return toast('请检查带有警告的推理强度');
   if ($('preferences').querySelector('.speedPicker[aria-invalid=true]')) return toast('请检查带有警告的模型速度');
   const changes = [];
   for (const [role, previous] of Object.entries(config.roles)) {
     const {model, reasoningEffort:effort, serviceTier} = readFields('role-' + role);
     if (model === previous.model && effort === (previous.reasoningEffort ?? null) && serviceTier === previous.serviceTier) continue;
-    if (!model || !validModel(model) || !effort) return toast('请检查' + (roleNames[role] || role) + '的模型与推理强度');
+    if (!model || !validModel(model) || effort === undefined) return toast('请检查' + (roleNames[role] || role) + '的模型与推理强度');
     changes.push({ role,model,effort,serviceTier:serviceTier || 'inherit' });
   }
   const routing = Object.fromEntries(Object.keys(tiers).map(t => [t,readFields('tier-' + t)]));
@@ -291,17 +317,31 @@ $('saveModels').onclick = async () => {
   } catch { toast('已保存 ' + count + ' / ' + changes.length + ' 项，请检查连接后重试'); }
   finally { $('preferences').inert = false; }
 };
+async function loadRuntime() {
+  let runtime;
+  try { runtime = await (await api('/runtime')).json(); } catch { /* Keep model selection usable offline. */ }
+  $('runtimeVersion').textContent = runtime ? 'Codex ' + (runtime.version || '版本未知') : '无法连接 Codex';
+  $('protocolVersion').textContent = runtime ? '插件协议 ' + runtime.protocolVersion : '';
+  $('executable').textContent = runtime?.command || '';
+  const status = runtime?.compatibility;
+  $('compatibility').dataset.status = status || 'unknown';
+  $('compatibility').textContent = ({match:'版本一致',different:'版本不同 · 已连接',unknown:'版本未识别'})[status] || '';
+}
 async function loadCatalog(event) {
+  void loadRuntime();
   const fromWorkflow = event?.currentTarget === $('flowCatalog');
   catalogRequested = true;
   $('catalog').disabled = $('flowCatalog').disabled = true;
   try {
-    catalog = new Map((await (await api('/models')).json()).map(m => [m.model,m.serviceTiers || []]));
-    for (const picker of document.querySelectorAll('.picker,.speedPicker')) picker.refresh();
+    const models = await (await api('/models')).json();
+    catalog = new Map(models.map(m => [m.model,m.serviceTiers || []]));
+    effortCatalog.clear();
+    for (const m of models) if (Array.isArray(m.efforts)) effortCatalog.set(m.model,m.efforts);
+    for (const picker of document.querySelectorAll('.picker,.speedPicker,.effort')) picker.refresh();
     preview();
     $('catalogStatus').textContent = '已读取 ' + catalog.size + ' 个模型。标准关闭加速，继承沿用上一级速度。';
     if (fromWorkflow) toast('已读取 ' + catalog.size + ' 个模型');
-  } catch { toast('无法读取模型速度，请检查 Codex 连接后点击读取模型'); }
+  } catch { toast('无法读取模型目录，请检查 Codex 连接后点击读取模型'); }
   finally { $('catalog').disabled = $('flowCatalog').disabled = false; }
 }
 $('flowCatalog').onclick = $('catalog').onclick = loadCatalog;

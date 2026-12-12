@@ -40,10 +40,16 @@ try {
   const setSpeed = (role,service_tier,error) => call('codex_config',{action:'set_role', role, service_tier},error);
   const plain = () => call('codex_turn',{conversation_id:'standalone',cwd,prompt:'test'});
   const plainReview = error => call('codex_review',{conversation_id:'standalone',cwd,target_type:'custom',instructions:'test'},error);
+  await call('codex_config',{action:'set_role', role:'dev', reasoning_effort:'persistent'});
+  await call('codex_turn',{conversation_id:'unsupported',cwd,prompt:'test'},'UNSUPPORTED_REASONING_EFFORT');
+  assert.equal(requests('thread/start').length,0);
+  await call('codex_config',{action:'set_role', role:'dev', reasoning_effort:'ultra'});
   await setSpeed('dev','turbo','INVALID_ARGUMENT');
   await setSpeed('dev','priority');
   const fast = await plain();
   assert.equal(fast.serviceTier,'priority');
+  assert.equal(requests('turn/start')[0].effort,'ultra');
+  await call('codex_config',{action:'set_role', role:'dev', reasoning_effort:'xhigh'});
   await setSpeed('dev','default');
   assert.equal((await plain()).threadId,fast.threadId);
   await setSpeed('dev','inherit');

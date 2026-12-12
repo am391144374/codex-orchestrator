@@ -206,7 +206,7 @@ function dispatch(message, mode) {
   const { id, method, params } = message;
   switch (method) {
     case "initialize":
-      send(result(id, { userAgent: "mock-app-server/0.1", codexHome: "/tmp", platformFamily: "unix", platformOs: "macos" }));
+      send(result(id, { userAgent: "codex-orchestrator/0.177.3 (mock) test (codex-orchestrator; 0.1.1)", codexHome: "/tmp", platformFamily: "unix", platformOs: "macos" }));
       break;
     case "initialized":
       break;
@@ -214,7 +214,8 @@ function dispatch(message, mode) {
       const data = ["gpt-6.2-sol", "gpt-6.2-astra"].map((model, index) => ({
         id: model, model, displayName: model, hidden: false, isDefault: index === 0,
         serviceTiers: (index ? ["priority"] : ["priority", "ultrafast"]).map(id => ({ id, name:id, description:id })),
-        defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "high", description: "High" }],
+        defaultReasoningEffort: "low", supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra",
+          ...(index ? ["persistent"] : [])].map(reasoningEffort => ({ reasoningEffort, description:reasoningEffort })),
         upgrade: null, upgradeInfo: null,
       }));
       if (mode === "paginated") {

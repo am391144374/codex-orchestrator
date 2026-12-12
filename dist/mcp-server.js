@@ -290,7 +290,7 @@ const TOOLS = [
                 },
                 role: { type: "string", description: "Role name for set_role (e.g. dev, review, research)." },
                 model: { type: "string", description: "Model id for set_role." },
-                reasoning_effort: { type: "string", description: "Reasoning effort for set_role." },
+                reasoning_effort: { type: ["string", "null"], description: "Reasoning effort from codex_models. null uses the model default." },
                 service_tier: { type: "string", enum: ["inherit", "default", "priority", "ultrafast"],
                     description: "Speed for set_role. inherit clears the override, default forces standard, priority selects Fast." },
                 sandbox: { type: "string", enum: ["read-only", "workspace-write", "danger-full-access"] },
@@ -980,7 +980,7 @@ export async function handleToolCall(name, args, client = serverClient) {
                 upgrade: m.upgrade,
                 upgradeInfo: m.upgradeInfo,
                 defaultReasoningEffort: m.defaultReasoningEffort,
-                supportedReasoningEfforts: m.supportedReasoningEfforts.map((e) => e.reasoningEffort),
+                supportedReasoningEfforts: m.supportedReasoningEfforts?.map((e) => e.reasoningEffort) ?? [],
                 serviceTiers: m.serviceTiers?.map(t => t.id) ?? m.additionalSpeedTiers ?? [],
                 defaultServiceTier: m.defaultServiceTier ?? null,
             })),
@@ -997,7 +997,7 @@ export async function handleToolCall(name, args, client = serverClient) {
                 (args.approval_policy !== undefined && !isApprovalPolicy(args.approval_policy))) {
                 throw new OrchestratorError("INVALID_ARGUMENT", "Invalid role sandbox or approval policy");
             }
-            if (args.reasoning_effort !== undefined)
+            if (args.reasoning_effort != null)
                 requiredString(args, "reasoning_effort");
             const serviceTier = args.service_tier;
             if (serviceTier !== undefined && serviceTier !== "inherit" && !isServiceTier(serviceTier)) {
@@ -1017,7 +1017,8 @@ export async function handleToolCall(name, args, client = serverClient) {
                 const roleConfig = {
                     model: model?.resolved ?? prev.model,
                     serviceTier: serviceTier === "inherit" ? undefined : serviceTier ?? prev.serviceTier,
-                    reasoningEffort: typeof args.reasoning_effort === "string" ? args.reasoning_effort : prev.reasoningEffort ?? "high",
+                    reasoningEffort: args.reasoning_effort === null ? null :
+                        typeof args.reasoning_effort === "string" ? args.reasoning_effort : prev.reasoningEffort,
                     sandbox: (typeof args.sandbox === "string" ? args.sandbox : prev.sandbox),
                     approvalPolicy: (typeof args.approval_policy === "string" ? args.approval_policy : prev.approvalPolicy),
                 };

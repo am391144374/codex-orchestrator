@@ -112,7 +112,7 @@ aside>.line { margin:0 5px 16px }
 .page h2 .icon { color:var(--accent); width:19px; height:19px }
 .columns,.editor,.controls,#stageModels { display:grid; gap:18px; grid-template-columns:repeat(2,minmax(0,1fr)) }
 .columns>.panel,.settings,.library { padding:21px }
-.row,.labels { display:grid; grid-template-columns:72px minmax(0,1fr) 98px 102px; align-items:center; gap:8px }
+.row,.labels { display:grid; grid-template-columns:72px minmax(0,1fr) 108px 102px; align-items:center; gap:8px }
 .labels { font-size:12px; color:var(--muted); margin:24px 0 0; padding-left:0 }
 .row { padding:17px 0 }
 .row+.row { border-top:1px solid var(--line) }
@@ -169,7 +169,12 @@ aside>.line { margin:0 5px 16px }
 .stageTitle { margin:17px 0 12px; padding-top:15px; border-top:1px solid var(--line) }
 .stage small { white-space:nowrap; min-width:30px }
 .stage .speedPicker { flex:0 0 102px }
-.speedPicker[aria-invalid=true] { color:var(--gold); border-color:#967346 }
+#runtime { display:flex; flex-wrap:wrap; align-items:center; gap:6px 16px; font-size:13px; color:var(--muted); margin-top:18px; padding-top:14px; border-top:1px solid var(--line) }
+#runtime strong { color:var(--ink) }
+#runtime code { margin-left:auto; overflow-wrap:anywhere; font-size:12px }
+#compatibility[data-status=match] { color:var(--green) }
+#compatibility[data-status=different] { color:var(--gold) }
+.effort[aria-invalid=true],.speedPicker[aria-invalid=true] { color:var(--gold); border-color:#967346 }
 .tag.speed { color:var(--green) }
 .stage select,.row select { font-size:13px; padding-left:8px }
 @media(min-width:741px) and (max-width:1000px) {

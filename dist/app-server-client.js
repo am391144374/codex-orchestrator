@@ -51,7 +51,7 @@ const sandboxModes = {
 };
 const sandboxProtocolModes = [...Object.keys(sandboxModes), "externalSandbox"];
 const approvalPolicies = ["untrusted", "on-request", "never"];
-const reasoningEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const reasoningEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 function safeMismatchEnum(value, allowed) {
     if (value === undefined || value === null || value === "")
         return "missing";
@@ -239,7 +239,7 @@ export class CodexAppServerClient {
     generation = 0;
     transport;
     startup;
-    modelSpeeds = new Map();
+    modelCapabilities = new Map();
     loadedThreads = new Map();
     stopping = false;
     dispatches = new Map();
@@ -348,7 +348,7 @@ export class CodexAppServerClient {
         if (this.transport?.generation !== generation)
             return;
         this.transport = undefined;
-        this.modelSpeeds.clear();
+        this.modelCapabilities.clear();
         this.startup = undefined;
         this.loadedThreads.clear();
         this.pendingDispatches.clear();
@@ -838,6 +838,12 @@ export class CodexAppServerClient {
         projection.write = this.trackWrite(write);
         return write;
     }
+    async runtimeInfo() {
+        return (await this.ensureStarted()).runtimeInfo();
+    }
+    modelEfforts(model) {
+        return this.modelCapabilities.get(model)?.efforts;
+    }
     async listModels(includeHidden = false) {
         const deadline = performance.now() + PRE_WAIT_MS;
         const transport = await this.ensureStarted(deadline);
@@ -854,11 +860,12 @@ export class CodexAppServerClient {
             cursor = response.nextCursor;
         }
         if (transport === this.transport) {
-            this.modelSpeeds.clear();
+            this.modelCapabilities.clear();
             for (const m of data) {
                 const speeds = m.serviceTiers?.map(t => t.id) ?? m.additionalSpeedTiers ?? [];
-                this.modelSpeeds.set(m.model, speeds);
-                this.modelSpeeds.set(m.id, speeds);
+                const efforts = m.supportedReasoningEfforts?.map(e => e.reasoningEffort);
+                this.modelCapabilities.set(m.model, { speeds, efforts });
+                this.modelCapabilities.set(m.id, { speeds, efforts });
             }
         }
         return { data, nextCursor: null };
@@ -1051,10 +1058,18 @@ export class CodexAppServerClient {
         const attempt = {};
         try {
             const transport = await this.ensureStarted(deadline);
-            if (job.serviceTier && job.serviceTier !== "default") {
-                if (!this.modelSpeeds.has(role.model))
-                    await this.listModels(true);
-                if (!this.modelSpeeds.get(role.model)?.includes(job.serviceTier)) {
+            const accelerated = job.serviceTier && job.serviceTier !== "default";
+            // A bound thread keeps its settings unless routing overrides an ordinary turn.
+            const effort = job.threadId ? (job.kind === "turn" ? effortOverride : undefined) : role.reasoningEffort;
+            const advanced = effort && !["none", "minimal", "low", "medium", "high", "xhigh"].includes(effort);
+            if ((accelerated || advanced) && !this.modelCapabilities.has(role.model))
+                await this.listModels(true);
+            const capabilities = this.modelCapabilities.get(role.model);
+            if (advanced && capabilities?.efforts && !capabilities.efforts.includes(effort)) {
+                throw new OrchestratorError("UNSUPPORTED_REASONING_EFFORT", "The selected model does not support this reasoning effort. Check model/list or select model default.");
+            }
+            if (job.serviceTier && accelerated) {
+                if (!capabilities?.speeds.includes(job.serviceTier)) {
                     throw new OrchestratorError("UNSUPPORTED_SERVICE_TIER", "The selected model does not advertise the requested speed. Check model/list or select standard speed.");
                 }
             }

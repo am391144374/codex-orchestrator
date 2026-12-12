@@ -1,6 +1,14 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
+// Version of the CLI used to generate src/protocol. The running server can differ.
+export const CODEX_PROTOCOL_VERSION = "0.177.3";
+export function codexRuntimeInfo(command, userAgent) {
+    // Only the first product token is the App Server. The suffix contains the client version.
+    const version = userAgent?.match(/^codex-orchestrator\/(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)(?:\s|$)/)?.[1] ?? null;
+    return { command, version, protocolVersion: CODEX_PROTOCOL_VERSION,
+        compatibility: !version ? "unknown" : version === CODEX_PROTOCOL_VERSION ? "match" : "different" };
+}
 export const OPT_OUT_NOTIFICATION_METHODS = [
     "item/agentMessage/delta",
     "item/plan/delta",
@@ -89,6 +97,10 @@ export class AppServerTransport {
     drainTimer;
     stopped;
     serverInfo;
+    executable;
+    runtimeInfo() {
+        return codexRuntimeInfo(this.executable, this.serverInfo?.userAgent);
+    }
     constructor(generation, config, onMessage, onLoss) {
         this.generation = generation;
         this.onMessage = onMessage;
@@ -103,6 +115,7 @@ export class AppServerTransport {
         catch {
             // Keep the default invocation for an invalid override.
         }
+        let entry;
         // npm on Windows installs a .cmd shim. Run its official Node entry point without a shell.
         if (process.platform === "win32" && /^(codex|codex\.exe|codex\.cmd)$/i.test(command)) {
             for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
@@ -116,11 +129,14 @@ export class AppServerTransport {
                 const cli = path.join(directory, "node_modules", "@openai", "codex", "bin", "codex.js");
                 if (existsSync(cli) && existsSync(path.join(directory, "codex.cmd"))) {
                     command = process.execPath;
+                    entry = cli;
                     args.unshift(cli);
                     break;
                 }
             }
         }
+        this.executable = entry ?? (path.isAbsolute(command) ? command : (process.env.PATH ?? "").split(path.delimiter)
+            .filter(dir => path.isAbsolute(dir)).map(dir => path.join(dir, command)).find(file => existsSync(file)) ?? command);
         this.child = spawn(command, args, { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
         this.child.on("error", (error) => this.lost(error.message));
         this.child.once("exit", (code, signal) => this.drainOutput("App Server exited (" + (signal ?? code) + ")"));

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { brokerRequest, callToolViaBroker, ensureBroker } from "../dist/broker-client.js";
+import { codexRuntimeInfo } from "../dist/app-server-transport.js";
 import { resolveBrokerSocketPath } from "../dist/broker.js";
 
 const dir = mkdtempSync(path.join(os.tmpdir(), "monitor-"));
@@ -33,6 +34,12 @@ try {
   assert.match(origin, /^http:\/\/127\.0\.0\.1:/);
   const headers = { Authorization:"Bearer " + hash.slice(1) };
   assert.equal((await fetch(origin + "/events")).status, 401);
+  assert.equal((await fetch(origin + "/runtime")).status, 401);
+  const runtime = await (await fetch(origin + "/runtime", {headers})).json();
+  assert.deepEqual(runtime, {command:process.execPath, version:"0.177.3",protocolVersion:"0.177.3",compatibility:"match"});
+  assert.equal(codexRuntimeInfo("codex", "codex-orchestrator/0.171.0 (client 0.177.3)").compatibility, "different");
+  assert.equal(codexRuntimeInfo("codex", "codex-orchestrator/0.178.0-alpha.3 (test)").version, "0.178.0-alpha.3");
+  assert.equal(codexRuntimeInfo("codex", "unknown (codex-orchestrator; 0.1.1)").compatibility, "unknown");
   assert.equal((await fetch(origin + "/models", { headers:{ ...headers, Origin:"https://other.invalid" } })).status, 403);
   const save = (input, source = origin) => fetch(origin + "/settings", {
     method:"POST", headers:{ ...headers, "Content-Type":"application/json", Origin:source }, body:JSON.stringify(input),
@@ -67,8 +74,13 @@ try {
   assert.deepEqual(catalog[1].serviceTiers,["priority"]);
   const role = { role:"dev", model:catalog[0].model, effort:"high", serviceTier:"priority", sandbox:"read-only" };
   assert.equal((await save({ ...role, serviceTier:"turbo" })).status, 400);
+  assert.equal((await save({ ...role, effort:"persistent" })).status, 400);
+  assert.equal((await save({ ...role, effort:null })).status, 200);
+  assert.equal(JSON.parse(readFileSync(path.join(dir, "config.json"))).roles.dev.reasoningEffort, null);
+  assert.equal((await save({ ...role, effort:"ultra" })).status, 200);
   assert.equal((await save(role)).status, 200);
   const tiers = { simple:{}, normal:{}, complex:{ model:catalog[1].model, reasoningEffort:"high", serviceTier:"default" } };
+  assert.equal((await save({adaptive:true, tiers:{...tiers,normal:{model:catalog[0].model,reasoningEffort:"persistent"}}})).status, 400);
   assert.equal((await save({ adaptive:true, tiers })).status, 200);
   const disk = JSON.parse(readFileSync(path.join(dir, "config.json")));
   assert.equal(disk.roles.dev.sandbox, "danger-full-access");
@@ -122,18 +134,30 @@ try {
       await page.click("#models");
       await page.click("#catalog");
       await page.getByText("已读取 2 个模型", { exact:false }).waitFor();
+      await page.getByText("版本一致").waitFor();
+      assert.match(await page.textContent('#runtime'), /Codex 0.177.3/);
+      assert.equal(await page.textContent('#executable'),process.execPath);
+      assert.equal(await page.locator('#role-dev .effort option[value="persistent"]').count(),0);
+      await page.selectOption("#role-review .effort", "persistent");
       await page.selectOption("#role-review-model", catalog[0].model);
-      await page.selectOption("#role-review .effort", "high");
+      assert.equal(await page.getAttribute('#role-review .effort','aria-invalid'),'true');
+      await page.click('#saveModels');
+      await page.getByText('请检查带有警告的推理强度').waitFor();
+      await page.selectOption("#role-review .effort", "ultra");
+      await page.selectOption("#role-dev .effort", "max");
       await page.selectOption("#role-review-speed", "priority");
       assert.equal(await page.locator('#tier-complex-speed option[value="ultrafast"]').count(),0);
       await page.selectOption("#role-dev-speed", "");
       await page.selectOption("#previewTier", "complex");
       assert.ok((await page.textContent("#resolved")).includes(catalog[1].model));
+      await page.selectOption("#tier-complex .effort", "persistent");
+      assert.match(await page.textContent('#resolved'),/persistent/);
       await page.selectOption("#tier-complex-model", "@custom");
       await page.fill("#tier-complex input", "example/custom-model");
       assert.match(await page.textContent("#resolved"), /example\/custom-model/);
       await page.click("#tier-complex .picker button");
       await page.selectOption("#tier-complex-model", catalog[0].model);
+      await page.selectOption("#tier-complex .effort", "ultra");
       await page.selectOption("#tier-complex-speed", "ultrafast");
       assert.match(await page.textContent("#resolved"), /UltraFast/);
       await page.click("#tasks");
@@ -146,6 +170,10 @@ try {
       await page.click("#models");
       assert.equal(await page.inputValue("#role-review-model"), catalog[0].model);
       assert.equal(await page.inputValue("#role-review-speed"), "priority");
+      await page.getByText("已读取 2 个模型", { exact:false }).waitFor();
+      assert.equal(await page.inputValue('#role-dev .effort'),'max');
+      assert.equal(await page.inputValue('#role-review .effort'),'ultra');
+      assert.equal(await page.inputValue('#tier-complex .effort'),'ultra');
       assert.equal(await page.inputValue("#role-dev-speed"), "");
       assert.equal(await page.inputValue("#tier-complex-speed"), "ultrafast");
       assert.equal(await page.inputValue("#tier-complex-model"), catalog[0].model);

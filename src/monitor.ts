@@ -14,7 +14,8 @@ const phases: Record<string, string> = {
   completed: "已完成", interrupted: "已中断", failed: "执行失败", unknown: "需要核对", rejected: "派发失败",
 };
 const done = new Set(["completed", "failed", "interrupted", "rejected", "unknown"]);
-const effortValues = ["none", "minimal", "low", "medium", "high", "xhigh"];
+// Older servers and custom IDs can lack an effort catalog.
+const legacyEfforts = ["none", "minimal", "low", "medium", "high", "xhigh"];
 const tiers = ["simple", "normal", "complex"];
 interface Card {
   workflow?: StoredJob["workflow"];
@@ -89,20 +90,26 @@ async function changeSettings(req: IncomingMessage, client: CodexAppServerClient
     if (body.length > 65536) throw new Error("Request too large");
   }
   const input: unknown = JSON.parse(body);
-  const validModel = (v: unknown) => typeof v === "string" && /^[a-z0-9][a-z0-9._:/-]{0,127}$/i.test(v);
-  const validEffort = (v: unknown) => typeof v === "string" && effortValues.includes(v);
+  const validModel = (v: unknown): v is string => typeof v === "string" && /^[a-z0-9][a-z0-9._:/-]{0,127}$/i.test(v);
+  const validEffort = async (model: string | undefined, effort: unknown) => {
+    if (effort === null) return true;
+    if (typeof effort !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(effort)) return false;
+    if (!model) return true; // The effective model depends on the role and workflow stage.
+    if (!client.modelEfforts(model)) await client.listModels(true).catch(() => undefined);
+    return (client.modelEfforts(model) ?? legacyEfforts).includes(effort);
+  };
   if (!isRecord(input)) throw new Error("Invalid settings");
   if (input.workflows !== undefined) {
     await handleToolCall("codex_config", { action: "set_workflows", workflows: input.workflows }, client);
   } else if (typeof input.role === "string" && Object.hasOwn(settings().roles, input.role) &&
-      validModel(input.model) && validEffort(input.effort)) {
+      validModel(input.model) && await validEffort(input.model, input.effort)) {
     await handleToolCall("codex_config", { action: "set_role", role: input.role, model: input.model, reasoning_effort: input.effort, service_tier: input.serviceTier }, client);
   } else if (typeof input.adaptive === "boolean" && isRecord(input.tiers)) {
     const routing: Record<string, unknown> = {};
     for (const tier of tiers) {
       const value = input.tiers[tier];
       if (!isRecord(value) || (value.model !== undefined && !validModel(value.model)) ||
-          (value.reasoningEffort != null && !validEffort(value.reasoningEffort))) throw new Error("Invalid tier");
+          (value.reasoningEffort != null && !await validEffort(value.model, value.reasoningEffort))) throw new Error("Invalid tier");
       routing[tier] = { model: value.model, reasoningEffort: value.reasoningEffort, serviceTier: value.serviceTier };
     }
     await handleToolCall("codex_config", { action: "set_experimental", adaptive_model_routing: input.adaptive, routing_tiers: routing }, client);
@@ -160,6 +167,7 @@ export function createMonitor(client: CodexAppServerClient) {
       send(res, initial);
       return;
     }
+    if (req.method === "GET" && route === "/runtime") return json(await client.runtimeInfo());
     if (req.method === "GET" && route === "/models") {
       // Some providers hide the unprefixed IDs already used by existing installations.
       const models = await client.listModels(true);
@@ -169,7 +177,7 @@ export function createMonitor(client: CodexAppServerClient) {
         ...workflows.profiles.flatMap(p => Object.values(p.models)),
       ]);
       return json(models.data.filter(m => !m.hidden || configured.has(m.model)).map(m => ({
-        model: m.model, efforts: m.supportedReasoningEfforts.map(e => e.reasoningEffort),
+        model: m.model, efforts: m.supportedReasoningEfforts?.map(e => e.reasoningEffort),
         serviceTiers: m.serviceTiers?.map(t => t.id) ?? m.additionalSpeedTiers ?? [],
       })));
     }

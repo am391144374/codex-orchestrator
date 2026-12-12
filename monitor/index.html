@@ -35,7 +35,11 @@
     <div class="routePick"><select id="previewRole" aria-label="预览角色"></select><span>＋</span><select id="previewTier" aria-label="预览分级"></select></div>
     <span class="arrow">→</span><strong id="resolved"></strong>
   </section>
-  <small>预览按当前选择计算。流程阶段可分别覆盖模型和速度，加速档位取决于实际使用的模型。</small>
+  <small>流程阶段可覆盖模型和速度。已有线程保留绑定模型，推理强度和速度取决于实际使用的模型。</small>
+  <section id="runtime" aria-label="运行环境" aria-live="polite">
+    <strong>运行环境</strong><span id="runtimeVersion">正在读取 Codex 版本…</span><span id="protocolVersion"></span>
+    <span id="compatibility"></span><code id="executable"></code>
+  </section>
 </main>
 <main id="flows" class="page" hidden>
   <div class="line heading"><div><h1>开发流程</h1><p>为新任务选择流程。已登记的任务继续使用原配置。</p></div>
