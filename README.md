@@ -7,7 +7,7 @@
 - **多角色持久线程**：内置 `dev`（实现）、`review`（只读独立审查）、`research`（只读调研）角色，各角色维护独立的 Codex Thread，避免调研、开发与审查互相污染上下文。
 - **瘦协调器与零轮询唤醒**：
   - 通过 `context_files` 按文件路径传参，避免在 Prompt 中粘贴大段源码或日志。
-  - 支持 `async: true` 异步提交，返回基于 `fs.watch` 的 `waitCommand`（`dist/wait-job.js`），在后台等待任务完成或交互事件，无需轮询。
+  - 支持 `async: true` 异步提交，返回 `waitCommand`（`dist/wait-job.js`）。后台命令通过本地 Socket 等待任务完成、失败或需要交互，默认无超时，等待期间不轮询。
   - 超长输出默认压缩并持久化落盘（`outputTruncated: true` + `fullOutputPath`），可按需通过 `codex_result(full=true)` 读取完整内容。
 - **交互审批与安全门禁**：
   - 完整承接 Codex 原生交互请求（命令审批、文件变更审批、权限授予、用户输入、Elicitation）。
@@ -117,6 +117,7 @@ pnpm build
 ### 不确定派发与异常恢复
 
 - **`DISPATCH_UNKNOWN`**：表示请求可能已发往 Codex App Server 但尚未收到确认。请保留原 `job_id` 与 `request_id`，在所属会话窗口中通过 `codex_session(action="wait")` 或 `codex_result` 对账，不要盲目重发或重置。
+- **后台等待**  在原会话后台执行返回的 `waitCommand`。命令通过 `--data-dir` 定位任务快照，已有结果可直接读取。运行中的任务通过 Unix Domain Socket 或 Windows 命名管道连接到负责该任务的 MCP 或 Broker。连接意外断开时重新核对快照，仍在运行时最多重连一次。若返回 `DISPATCH_UNKNOWN`，保留原任务 ID 并按上面的步骤对账。
 - **存储短暂不可用**：若终端落盘或目录 `fsync` 失败，恢复存储访问后在原会话窗口重试 `wait` / `result` 即可补齐落盘。
 - **锁清理与备份**：记录了已退出进程 PID 的快照锁会自动回收；无归属锁或损坏的 JSON 请先备份原文件并确认相关 MCP / Codex 进程状态后再手动恢复。
 - **跨版本升级与旧版迁移**：在升级或回滚前，请先等待活跃任务结束并停止所有共用同一数据目录的 MCP 与 App Server 进程，同时备份数据目录。若存在历史 `conversations.default` 绑定，可在所有写入进程停止后，先核验并迁移至真实 `conversationId` 再重启。
@@ -135,7 +136,7 @@ pnpm build
 | `CODEX_APP_SERVER_CMD` | 覆盖启动 App Server 的命令（默认读取 `CODEX_BIN`）。 |
 | `CODEX_APP_SERVER_ARGS` | JSON 数组格式，自定义传递给 App Server 的启动参数。 |
 | `CODEX_ORCHESTRATOR_DATA_DIR` | 自定义状态与配置存储目录。 |
-| `CODEX_ORCHESTRATOR_EVENT_DIR` | 自定义异步任务事件目录（供 `wait-job.js` 监听）。 |
+| `CODEX_ORCHESTRATOR_EVENT_DIR` | 指定长文本输出文件目录，保留原环境变量名。 |
 | `CODEX_ORCHESTRATOR_USE_BROKER` | 设为 `1` 时启用本地 Broker 复用模式。 |
 | `CODEX_ORCHESTRATOR_BROKER_SOCKET` | 显式指定 Broker 通信 Socket / 命名管道路径。 |
 | `CODEX_ORCHESTRATOR_RPC_TIMEOUT_MS` | 自定义单次 App Server RPC 超时时间（毫秒）。 |

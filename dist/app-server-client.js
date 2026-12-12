@@ -8,7 +8,8 @@ import { canonicalWorkspace, clampTurnTimeoutSec, getOrCreateConversation, isHig
 import { assertManagedSubmission, contractKey, observeBudgetAndScope, validateDevReport } from "./convergence.js";
 import { buildDynamicToolsForRole, normalizeDynamicToolResponse } from "./dynamic-handoff.js";
 import { resolvePathWithMissingTail, samePath } from "./filesystem-path.js";
-import { buildWaitCommand, compactTurnResult, eventFilePath, publishJobEvent, resolveEventDir } from "./job-events.js";
+import { buildWaitCommand, compactTurnResult } from "./job-events.js";
+import { startWaitServer } from "./wait-socket.js";
 import { JobStore, jobs, payloadHash, reserved, storageError, storedError } from "./job-store.js";
 import { workspaceEvidenceFingerprint } from "./workspace-scope.js";
 import { resolveTurnRouting } from "./model-router.js";
@@ -238,7 +239,8 @@ export class CodexAppServerClient {
     startup;
     loadedThreads = new Map();
     stopping = false;
-    dispatches = new Set();
+    dispatches = new Map();
+    waitServer;
     stateWrites = new Set();
     pendingDispatches = new Map();
     jobFailures = new Map();
@@ -251,47 +253,19 @@ export class CodexAppServerClient {
     bindingRecoveries = new Map();
     bindingCalls = new Map();
     resolvedRequests = new Set();
-    eventSeqs = new Map();
     unsupportedSteerGeneration;
-    emitJobEvent(job, state, payload) {
-        const seq = (this.eventSeqs.get(job.jobId) ?? 0) + 1;
-        if (state === "terminal" || state === "error")
-            this.eventSeqs.delete(job.jobId);
-        else
-            this.eventSeqs.set(job.jobId, seq);
-        try {
-            publishJobEvent({
-                version: 1,
-                seq,
-                jobId: job.jobId,
-                conversationId: job.conversationId,
-                role: job.role,
-                ownerPid: this.store.owner.pid,
-                ownerInstanceId: this.store.owner.instanceId,
-                updatedAt: new Date().toISOString(),
-                state,
-                ...payload,
-            });
+    async waitOnSocket(conversationId, id, signal) {
+        const job = this.ownedJob(conversationId, id);
+        if (job.owner.instanceId !== this.store.owner.instanceId) {
+            throw this.dispatchUnknown(id, "Job belongs to a different server instance");
         }
-        catch (error) {
-            process.stderr.write("[codex-orchestrator] Failed to publish job event: " + String(error) + "\n");
-        }
-        return seq;
+        // A concurrent idempotent submission may already see the reservation before turn/start returns.
+        await this.dispatches.get(id);
+        signal.throwIfAborted();
+        return this.waitForJob(id, undefined, false, signal);
     }
     withWaitHandle(view, jobId, conversationId) {
-        const eventSeq = this.eventSeqs.get(jobId) ?? 0;
-        return {
-            ...view,
-            eventSeq,
-            eventFile: eventFilePath(jobId),
-            waitCommand: buildWaitCommand({
-                scriptPath: WAIT_JOB_SCRIPT,
-                jobId,
-                conversationId,
-                afterSeq: eventSeq,
-                eventDir: resolveEventDir(),
-            }),
-        };
+        return { ...view, waitCommand: buildWaitCommand({ scriptPath: WAIT_JOB_SCRIPT, jobId, conversationId }) };
     }
     readyInteractionFor(tracker) {
         if (tracker.cancelling)
@@ -321,11 +295,12 @@ export class CodexAppServerClient {
     }
     async shutdown() {
         this.stopping = true;
+        await this.waitServer?.then((close) => close(), () => { });
         // Claims and projections may be in flight as the host closes its input.
         await Promise.allSettled(this.stateWrites);
         await Promise.allSettled([...this.trackers.keys()].map((id) => this.recoverJob(id)));
         await this.transport?.close();
-        await Promise.allSettled(this.dispatches);
+        await Promise.allSettled(this.dispatches.values());
         await Promise.allSettled(this.stateWrites);
         await this.flushRecovery();
     }
@@ -621,7 +596,6 @@ export class CodexAppServerClient {
         }, Boolean).then(() => {
             tracker.storageFailure = undefined;
             this.trackers.delete(tracker.job.jobId);
-            this.emitJobEvent(tracker.job, "terminal", { result: compactTurnResult(result) });
         }).catch((error) => {
             tracker.storageFailure = storageError(error, tracker.job.jobId);
         }).finally(() => {
@@ -820,19 +794,6 @@ export class CodexAppServerClient {
         }, Boolean).then(() => {
             if (live() && projection.show) {
                 entry.ready = true;
-                this.emitJobEvent(tracker.job, "awaiting_interaction", {
-                    result: {
-                        ...resultView(tracker.job, tracker.slot, tracker),
-                        status: "awaiting_interaction",
-                        interaction: summary,
-                        recentProgress: tracker.progress.slice(),
-                    },
-                });
-            }
-            else if (!projection.show && !tracker.sealed && !this.readyInteractionFor(tracker)) {
-                this.emitJobEvent(tracker.job, tracker.cancelling ? "cancelling" : "running", {
-                    result: resultView(tracker.job, tracker.slot, tracker),
-                });
             }
             if (this.projections.get(entry) === projection)
                 this.projections.delete(entry);
@@ -923,6 +884,17 @@ export class CodexAppServerClient {
                 throw failure.job.conversationId === input.conversationId ? error : storageError(error);
             });
         }
+        if (this.stopping)
+            throw new OrchestratorError("TRANSPORT_LOST", "MCP server is shutting down", true);
+        // Bind before publishing a reservation so other windows can always reach the owner.
+        this.waitServer ??= startWaitServer(this.store.owner.instanceId, this.waitOnSocket.bind(this));
+        try {
+            await this.waitServer;
+        }
+        catch (error) {
+            this.waitServer = undefined;
+            throw new OrchestratorError("WAIT_SERVER_UNAVAILABLE", String(error), true);
+        }
         const newJobId = "job_" + randomUUID();
         const attemptId = randomUUID();
         let reservation;
@@ -1001,12 +973,12 @@ export class CodexAppServerClient {
         const { job, role, effortOverride } = await this.trackWrite(claim);
         if (role) {
             const dispatch = this.startJob(job, role, payload, deadline, effortOverride);
-            this.dispatches.add(dispatch);
+            this.dispatches.set(job.jobId, dispatch);
             try {
                 await dispatch;
             }
             finally {
-                this.dispatches.delete(dispatch);
+                this.dispatches.delete(job.jobId);
             }
         }
         return this.waitForJob(job.jobId, input.timeoutSec, input.async === true);
@@ -1087,7 +1059,6 @@ export class CodexAppServerClient {
                 this.jobFailures.delete(job.jobId);
             if (lostTracker && this.trackers.get(job.jobId) === lostTracker)
                 this.trackers.delete(job.jobId);
-            this.emitJobEvent(job, "error", { error: error.describe() });
         }).catch((failure) => {
             throw new OrchestratorError("STORAGE_UNAVAILABLE", failure.message, true, error.requires_reconcile, job.jobId);
         }).finally(() => {
@@ -1330,14 +1301,6 @@ export class CodexAppServerClient {
             }
             if (terminal(turn.status))
                 this.acceptTerminal(tracker, turn);
-            else if (!tracker.sealed) {
-                const pendingInteraction = this.readyInteractionFor(tracker);
-                if (!pendingInteraction) {
-                    this.emitJobEvent(confirmed, "running", {
-                        result: { ...resultView(confirmed, slot, tracker), recentProgress: tracker.progress.slice() },
-                    });
-                }
-            }
         }
         catch (error) {
             if (tracker && !tracker.sealed) {
@@ -1478,9 +1441,10 @@ export class CodexAppServerClient {
                 await this.persistSteer(key, settlement);
         }
     }
-    async waitForJob(id, timeoutSec, asyncMode = false) {
-        const effectiveTimeoutSec = asyncMode ? 0 : clampTurnTimeoutSec(timeoutSec, loadConfig().defaultTurnTimeoutSec);
-        const deadline = performance.now() + effectiveTimeoutSec * 1000;
+    async waitForJob(id, timeoutSec, asyncMode = false, signal) {
+        const effectiveTimeoutSec = asyncMode || signal ? 0 : clampTurnTimeoutSec(timeoutSec, loadConfig().defaultTurnTimeoutSec);
+        // Socket waits have no deadline. Only MCP tool calls use bounded wait slices.
+        const deadline = signal ? Infinity : performance.now() + effectiveTimeoutSec * 1000;
         let retriedSettlement = false;
         await this.recoverJob(id);
         while (true) {
@@ -1502,11 +1466,12 @@ export class CodexAppServerClient {
                 if (entry.tracker === tracker && projection.error)
                     throw projection.error;
             }
+            signal?.throwIfAborted();
             const remaining = deadline - performance.now();
             if (tracker && !tracker.sealed) {
                 const pending = this.readyInteractionFor(tracker);
                 if (pending || remaining <= 0) {
-                    const view = { ...resultView(tracker.job, tracker.slot, tracker), effectiveTimeoutSec, recentProgress: tracker.progress.slice() };
+                    const view = { ...resultView(tracker.job, tracker.slot, tracker), ...(!signal && { effectiveTimeoutSec }), recentProgress: tracker.progress.slice() };
                     return pending
                         ? { ...view, status: "awaiting_interaction", interaction: pending.summary }
                         : this.withWaitHandle(view, id, view.conversationId);
@@ -1519,7 +1484,9 @@ export class CodexAppServerClient {
                     throw new OrchestratorError("JOB_NOT_FOUND", "Job not found");
                 const result = this.durableResult(job);
                 if (result)
-                    return { ...compactTurnResult(result), effectiveTimeoutSec };
+                    return { ...compactTurnResult(result), ...(!signal && { effectiveTimeoutSec }) };
+                if (signal && !tracker)
+                    throw this.dispatchUnknown(id, "No active tracker for this job");
                 if (!tracker && !this.ownerMayBeRunning(job))
                     throw this.dispatchUnknown(id, "Job owner exited before settlement");
                 if (remaining <= 0) {
@@ -1532,11 +1499,14 @@ export class CodexAppServerClient {
             if (tracker) {
                 await new Promise((resolve) => {
                     const wake = () => {
-                        clearTimeout(timer);
+                        if (timer)
+                            clearTimeout(timer);
+                        signal?.removeEventListener("abort", wake);
                         tracker.waiters.delete(wake);
                         resolve();
                     };
-                    const timer = setTimeout(wake, Math.max(1, remaining));
+                    const timer = signal ? undefined : setTimeout(wake, Math.max(1, remaining));
+                    signal?.addEventListener("abort", wake, { once: true });
                     tracker.waiters.add(wake);
                 });
             }
@@ -1595,11 +1565,6 @@ export class CodexAppServerClient {
                 entry.claim = undefined;
                 this.wakeWaiters(tracker);
             }
-        }
-        if (!tracker.sealed && !this.readyInteractionFor(tracker)) {
-            this.emitJobEvent(tracker.job, tracker.cancelling ? "cancelling" : "running", {
-                result: { ...resultView(tracker.job, tracker.slot, tracker), recentProgress: tracker.progress.slice() },
-            });
         }
         return this.waitForJob(tracker.job.jobId, input.timeoutSec, input.async === true);
     }
@@ -1895,10 +1860,10 @@ export class CodexAppServerClient {
         }
         const work = this.runBindingChange(recovery, resolveBinding, threadId, deadline).finally(() => {
             this.bindingCalls.delete(key);
-            this.dispatches.delete(work);
+            this.dispatches.delete(recovery.opId);
         });
         this.bindingCalls.set(key, { payloadHash: recovery.payloadHash, work });
-        this.dispatches.add(work);
+        this.dispatches.set(recovery.opId, work);
         return work;
     }
     checkBindingPayload(recovery, previousHash) {

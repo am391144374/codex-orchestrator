@@ -8,7 +8,7 @@ import { callToolViaBroker } from "./broker-client.js";
 import { resolveBrokerSocketPath } from "./broker.js";
 import { adjudicationKey, canonicalContractHash, contractKey, findAdjudication, getOrCreateManagedState, parseAcceptedFindingIds, parseContractRef, parseJobPurpose, validateAdjudicationInput, validateDevReport, } from "./convergence.js";
 import { jobs } from "./job-store.js";
-import { pruneOldJobEvents } from "./job-events.js";
+import { pruneOldOutputs } from "./job-events.js";
 import { DEFAULT_EXPERIMENTAL_CONFIG } from "./model-router.js";
 import { listTasksSummary, parseRiskTier, parseTaskPhase, switchActiveTask, syncTaskOnSetContract, transitionTaskPhase, VALID_RISK_TIERS, } from "./task-manager.js";
 import { captureWorkspaceSnapshot, checkWorkspaceDiff } from "./workspace-scope.js";
@@ -1181,7 +1181,7 @@ async function handleRpcMessage(msg) {
     }
 }
 export function startMcpServer() {
-    pruneOldJobEvents();
+    pruneOldOutputs();
     void serverClient.store.mutate(pruneDeadPendingInteractions, (removed) => removed > 0).catch((error) => {
         process.stderr.write("[codex-orchestrator] Could not prune stale interactions: " + String(error) + "\n");
     });

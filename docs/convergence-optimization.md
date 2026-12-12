@@ -203,7 +203,7 @@ acceptance:
   - id: AC-05
     check: 本任务新增差异没有越界改动或未获批准的依赖
 selected_design:
-  - 保留现有 fs.watch 和 waitCommand
+  - 保留现有本地 Socket 等待机制和 waitCommand
   - 增加有界等待及低频本地状态对账
   - 优先复用现有状态读取和错误表示
 expected_scope:

@@ -1,148 +1,58 @@
 #!/usr/bin/env node
-import { watch, type FSWatcher } from "node:fs";
-import path from "node:path";
+import net from "node:net";
+import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { ensureEventDir, eventFilePath, readJobEvent, resolveEventDir } from "./job-events.js";
+import { OrchestratorError } from "./app-server-transport.js";
+import { isProcessAlive, isRecord, ownValue } from "./config.js";
+import { compactTurnResult } from "./job-events.js";
+import { JobStore, jobs, storageError, storedError, type StoredJob } from "./job-store.js";
+import { waitEndpoint, waitError, type WaitOutcome } from "./wait-socket.js";
 
-export interface WaitJobOptions {
-  jobId: string;
-  conversationId?: string;
-  afterSeq?: number;
-  eventDir?: string;
-  timeoutSec?: number;
-}
-
-export interface WaitJobOutcome {
-  exitCode: number;
-  payload: unknown;
-}
-
-function isAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+async function receive(job: StoredJob, signal: AbortSignal): Promise<WaitOutcome> {
+  const { jobId, conversationId, owner: { instanceId } } = job;
+  const socket = net.createConnection({ path: waitEndpoint(instanceId), signal });
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+    socket.setEncoding("utf8");
+    socket.once("connect", () => socket.write(JSON.stringify({ jobId, conversationId, instanceId }) + "\n"));
+    let response = "";
+    for await (const chunk of socket) response += chunk;
+    const reply: unknown = JSON.parse(response);
+    if (!isRecord(reply) || (reply.exitCode !== 0 && reply.exitCode !== 1) || !isRecord(reply.payload)) {
+      throw new Error("Invalid wait response");
+    }
+    return { exitCode: reply.exitCode, payload: reply.payload };
+  } finally {
+    socket.destroy();
   }
 }
 
-export function waitForJobEvent(options: WaitJobOptions): Promise<WaitJobOutcome> {
-  const { jobId, conversationId, afterSeq = 0, timeoutSec = 0 } = options;
-  const eventDir = ensureEventDir(options.eventDir || resolveEventDir());
-  const file = eventFilePath(jobId, eventDir);
-  const targetName = path.basename(file);
-
-  return new Promise((resolve) => {
-    let settled = false;
-    let lastOwnerPid: number | undefined;
-    let watcher: FSWatcher | undefined;
-    let livenessTimer: NodeJS.Timeout | undefined;
-    let timeoutTimer: NodeJS.Timeout | undefined;
-
-    const cleanup = () => {
-      if (watcher) {
-        try { watcher.close(); } catch { /* ignore */ }
-        watcher = undefined;
-      }
-      if (livenessTimer) {
-        clearInterval(livenessTimer);
-        livenessTimer = undefined;
-      }
-      if (timeoutTimer) {
-        clearTimeout(timeoutTimer);
-        timeoutTimer = undefined;
-      }
-      process.off("SIGINT", onSigInt);
-      process.off("SIGTERM", onSigTerm);
-    };
-
-    const finish = (exitCode: number, payload: unknown) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({ exitCode, payload });
-    };
-
-    const onSigInt = () => finish(130, { code: "INTERRUPTED", message: "wait-job interrupted by SIGINT", job_id: jobId });
-    const onSigTerm = () => finish(143, { code: "INTERRUPTED", message: "wait-job terminated by SIGTERM", job_id: jobId });
-
-    const check = () => {
-      if (settled) return;
-      const record = readJobEvent(file);
-      if (!record || record.jobId !== jobId) return;
-      if (conversationId && record.conversationId !== conversationId) {
-        finish(1, {
-          code: "JOB_NOT_FOUND",
-          message: "Job does not belong to this conversation",
-          retryable: false,
-          requires_reconcile: false,
-          job_id: jobId,
-        });
-        return;
-      }
-      lastOwnerPid = record.ownerPid;
-      if (record.state === "terminal") {
-        finish(0, record.result);
-        return;
-      }
-      if (record.state === "error") {
-        const err = record.error ?? {
-          code: "DISPATCH_UNKNOWN",
-          message: "Job failed",
-          retryable: false,
-          requires_reconcile: true,
-          job_id: jobId,
-        };
-        finish(1, { ...err, error: err.message });
-        return;
-      }
-      if (record.state === "awaiting_interaction" && record.seq > afterSeq) {
-        finish(0, record.result);
-      }
-    };
-
-    process.on("SIGINT", onSigInt);
-    process.on("SIGTERM", onSigTerm);
-
-    // Attach the kernel directory watcher before the initial read so rapid transitions cannot be missed.
-    watcher = watch(eventDir, { persistent: true }, (_eventType, filename) => {
-      if (!filename || filename === targetName || filename.startsWith(targetName)) check();
-    });
-    watcher.on("error", (err) => {
-      finish(1, {
-        code: "STORAGE_UNAVAILABLE",
-        message: "Event watcher failed: " + (err instanceof Error ? err.message : String(err)),
-        retryable: true,
-        requires_reconcile: true,
-        job_id: jobId,
-      });
-    });
-
-    check();
-    if (settled) return;
-
-    livenessTimer = setInterval(() => {
-      if (settled || !lastOwnerPid || isAlive(lastOwnerPid)) return;
-      check();
-      if (!settled) {
-        finish(1, {
-          code: "DISPATCH_UNKNOWN",
-          message: "Owning MCP server exited before job settled",
-          retryable: false,
-          requires_reconcile: true,
-          job_id: jobId,
-        });
-      }
-    }, 2000);
-
-    if (timeoutSec > 0) {
-      timeoutTimer = setTimeout(() => {
-        finish(0, { job_id: jobId, status: "running", timedOut: true });
-      }, Math.ceil(timeoutSec * 1000));
+async function waitForJob(jobId: string, conversationId: string, signal: AbortSignal): Promise<WaitOutcome> {
+  const store = new JobStore();
+  // Read once to locate the owner, then only on disconnect or an explicit timeout.
+  // One reconnect covers transient disconnects without turning failures into a polling loop.
+  let failure = "Job owner exited";
+  for (let attempt = 0; attempt <= 2; attempt++) {
+    const job = ownValue(jobs(store.read()), jobId);
+    if (!job || job.conversationId !== conversationId) {
+      return waitError(new OrchestratorError("JOB_NOT_FOUND", "Job not found", false, false, jobId));
     }
-  });
+    if (job.failure || job.result) {
+      store.syncDir();
+      if (job.failure) return waitError(storedError(job.failure));
+      return { exitCode: 0, payload: compactTurnResult(job.result!) };
+    }
+    if (signal.aborted) return signal.reason;
+    if (attempt === 2 || !isProcessAlive(job.owner.pid)) break;
+    try {
+      return await receive(job, signal);
+    } catch (error) {
+      if (signal.aborted && signal.reason.exitCode !== 0) return signal.reason;
+      failure = (error as NodeJS.ErrnoException).code ?? "Connection closed without a valid response";
+    }
+  }
+  return waitError(new OrchestratorError("DISPATCH_UNKNOWN",
+    failure + ". Reconcile via codex_result or codex_session(wait).", false, true, jobId));
 }
 
 async function main(): Promise<void> {
@@ -150,45 +60,38 @@ async function main(): Promise<void> {
     options: {
       job: { type: "string" },
       conversation: { type: "string" },
-      "after-seq": { type: "string" },
-      "event-dir": { type: "string" },
+      "data-dir": { type: "string" },
       timeout: { type: "string" },
     },
     allowPositionals: false,
   });
   const jobId = values.job?.trim();
-  if (!jobId) {
-    process.stderr.write("Usage: wait-job --job <jobId> [--conversation <id>] [--after-seq <n>] [--event-dir <dir>] [--timeout <sec>]\n");
+  const conversationId = values.conversation?.trim();
+  const timeoutSec = Number(values.timeout ?? 0);
+  if (!jobId || !conversationId || !Number.isFinite(timeoutSec) || timeoutSec < 0 || timeoutSec * 1000 > 2147483647) {
+    process.stderr.write("Usage: wait-job --job <jobId> --conversation <id> [--data-dir <dir>] [--timeout <sec>]\n");
     process.exitCode = 2;
     return;
   }
-  const afterSeq = values["after-seq"] !== undefined ? Number(values["after-seq"]) : 0;
-  const timeoutSec = values.timeout !== undefined ? Number(values.timeout) : 0;
-  if (!Number.isFinite(afterSeq) || afterSeq < 0 || !Number.isFinite(timeoutSec) || timeoutSec < 0) {
-    process.stderr.write("Invalid --after-seq or --timeout value\n");
-    process.exitCode = 2;
-    return;
-  }
-  const outcome = await waitForJobEvent({
-    jobId,
-    conversationId: values.conversation?.trim() || undefined,
-    afterSeq: Math.floor(afterSeq),
-    eventDir: values["event-dir"]?.trim() || undefined,
-    timeoutSec,
+  if (values["data-dir"]) process.env.CODEX_ORCHESTRATOR_DATA_DIR = values["data-dir"];
+  const controller = new AbortController();
+  const interrupt = (exitCode: number, signal: string) => controller.abort({
+    exitCode, payload: { code: "INTERRUPTED", message: "wait-job interrupted by " + signal, job_id: jobId },
   });
+  process.once("SIGINT", () => interrupt(130, "SIGINT"));
+  process.once("SIGTERM", () => interrupt(143, "SIGTERM"));
+  if (timeoutSec > 0) {
+    setTimeout(() => controller.abort({
+      exitCode: 0, payload: { job_id: jobId, status: "running", timedOut: true },
+    }), Math.ceil(timeoutSec * 1000)).unref();
+  }
+  const outcome = await waitForJob(jobId, conversationId, controller.signal)
+    .catch((error) => waitError(storageError(error, jobId)));
   process.stdout.write(JSON.stringify(outcome.payload, null, 2) + "\n");
   process.exitCode = outcome.exitCode;
 }
 
-const isDirect = (() => {
-  try {
-    return Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-})();
-
-if (isDirect) {
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   void main().catch((error) => {
     process.stderr.write(String(error) + "\n");
     process.exitCode = 1;

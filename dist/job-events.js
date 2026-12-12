@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, } from "node:fs";
+import { closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, renameSync, unlinkSync, writeFileSync, } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { resolveDataDir } from "./config.js";
 export const COMPACT_MESSAGE_CHARS = 3_000;
 export const COMPACT_MAX_FILES = 20;
 export const COMPACT_MAX_COMMANDS = 5;
 export const COMPACT_COMMAND_CHARS = 240;
-export function resolveEventDir() {
+export function resolveOutputDir() {
     const override = process.env.CODEX_ORCHESTRATOR_EVENT_DIR?.trim();
     if (override)
         return override;
@@ -15,83 +16,26 @@ export function resolveEventDir() {
     const uid = typeof process.getuid === "function" ? process.getuid() : "user";
     return `/tmp/codex-orchestrator-events-${uid}`;
 }
-function assertSafeEventDir(dir) {
+function assertSafeOutputDir(dir) {
     const stat = lstatSync(dir);
     if (stat.isSymbolicLink() || !stat.isDirectory()) {
-        throw new Error("Unsafe event directory: " + dir);
+        throw new Error("Unsafe output directory: " + dir);
     }
     if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
-        throw new Error("Event directory is not owned by the current user: " + dir);
+        throw new Error("Output directory is not owned by the current user: " + dir);
     }
 }
-export function ensureEventDir(dir = resolveEventDir()) {
+export function ensureOutputDir(dir = resolveOutputDir()) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    assertSafeEventDir(dir);
+    assertSafeOutputDir(dir);
     return dir;
 }
-export function eventFilePath(jobId, dir = resolveEventDir()) {
-    if (!/^[\w.-]+$/.test(jobId)) {
-        throw new Error("Invalid jobId for event file: " + jobId);
-    }
-    return path.join(dir, `${jobId}.json`);
-}
-export function publishJobEvent(record, dir = resolveEventDir()) {
-    ensureEventDir(dir);
-    const file = eventFilePath(record.jobId, dir);
-    const tmp = `${file}.tmp.${randomUUID()}`;
-    let created = false;
-    let renamed = false;
+export function pruneOldOutputs(maxAgeMs = 24 * 60 * 60 * 1000, dir = resolveOutputDir()) {
     try {
-        const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
-        created = true;
-        try {
-            writeFileSync(fd, JSON.stringify(record) + "\n", "utf8");
-        }
-        finally {
-            closeSync(fd);
-        }
-        renameSync(tmp, file);
-        renamed = true;
-        return file;
-    }
-    finally {
-        if (created && !renamed) {
-            try {
-                unlinkSync(tmp);
-            }
-            catch { /* ignore cleanup error */ }
-        }
-    }
-}
-export function readJobEvent(filePath) {
-    let raw;
-    try {
-        raw = readFileSync(filePath, "utf8");
-    }
-    catch (error) {
-        if (error?.code === "ENOENT")
-            return undefined;
-        return undefined;
-    }
-    try {
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
-            return undefined;
-        const record = parsed;
-        if (record.version !== 1 || typeof record.jobId !== "string" || typeof record.seq !== "number")
-            return undefined;
-        return record;
-    }
-    catch {
-        return undefined;
-    }
-}
-export function pruneOldJobEvents(maxAgeMs = 24 * 60 * 60 * 1000, dir = resolveEventDir()) {
-    try {
-        assertSafeEventDir(dir);
+        assertSafeOutputDir(dir);
         const cutoff = Date.now() - maxAgeMs;
         for (const name of readdirSync(dir)) {
-            if (!name.endsWith(".json") && !name.endsWith(".output.md") && !name.includes(".tmp."))
+            if (!name.endsWith(".output.md") && !name.includes(".output.md.tmp."))
                 continue;
             const target = path.join(dir, name);
             try {
@@ -103,17 +47,17 @@ export function pruneOldJobEvents(maxAgeMs = 24 * 60 * 60 * 1000, dir = resolveE
         }
     }
     catch {
-        // Best-effort cleanup; ignore missing or inaccessible event dirs.
+        // Best-effort cleanup; ignore missing or inaccessible output dirs.
     }
 }
-export function outputFilePath(jobId, dir = resolveEventDir()) {
+export function outputFilePath(jobId, dir = resolveOutputDir()) {
     if (!/^[\w.-]+$/.test(jobId)) {
         throw new Error("Invalid jobId for output file: " + jobId);
     }
     return path.join(dir, `${jobId}.output.md`);
 }
-export function writeFullOutputFile(jobId, content, dir = resolveEventDir()) {
-    ensureEventDir(dir);
+export function writeFullOutputFile(jobId, content, dir = resolveOutputDir()) {
+    ensureOutputDir(dir);
     const file = outputFilePath(jobId, dir);
     const tmp = `${file}.tmp.${randomUUID()}`;
     let created = false;
@@ -198,26 +142,10 @@ export function shellQuoteArg(arg) {
     return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 export function buildWaitCommand(input) {
-    const parts = [
-        "node",
-        shellQuoteArg(input.scriptPath),
+    return [
+        "node", shellQuoteArg(input.scriptPath),
         "--job", shellQuoteArg(input.jobId),
         "--conversation", shellQuoteArg(input.conversationId),
-        "--after-seq", String(Math.max(0, Math.floor(input.afterSeq))),
-    ];
-    const defaultDir = (() => {
-        const prev = process.env.CODEX_ORCHESTRATOR_EVENT_DIR;
-        delete process.env.CODEX_ORCHESTRATOR_EVENT_DIR;
-        try {
-            return resolveEventDir();
-        }
-        finally {
-            if (prev !== undefined)
-                process.env.CODEX_ORCHESTRATOR_EVENT_DIR = prev;
-        }
-    })();
-    if (process.env.CODEX_ORCHESTRATOR_EVENT_DIR?.trim() || (input.eventDir && input.eventDir !== defaultDir)) {
-        parts.push("--event-dir", shellQuoteArg(input.eventDir ?? resolveEventDir()));
-    }
-    return parts.join(" ");
+        "--data-dir", shellQuoteArg(path.resolve(resolveDataDir())),
+    ].join(" ");
 }

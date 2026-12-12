@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import childProcess, { spawn } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
+import { channel } from "node:diagnostics_channel";
 import {
   appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync,
   rmSync, writeFileSync,
@@ -231,6 +232,10 @@ function wireReplies(client, id) {
   return client.trace().filter((row) => row.direction === "in" && row.message.id === id && !row.message.method);
 }
 
+function waitArgs(f, job, conversation = identity) {
+  return ["--job", job.job_id, "--conversation", conversation, "--data-dir", f.data];
+}
+
 function runWaitJob(args, env = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [waitJobScript, ...args], {
@@ -402,16 +407,11 @@ const tests = {
       const dispatched = await turn(c, f, "ASYNC_ZERO_POLL", { async: true, timeout_sec: 60 });
       assert.equal(dispatched.status, "running");
       assert.equal(dispatched.effectiveTimeoutSec, 0);
-      assert.ok(dispatched.eventSeq >= 1);
-      assert.ok(dispatched.eventFile?.endsWith(`${dispatched.job_id}.json`));
-      assert.ok(dispatched.waitCommand?.includes("--after-seq"));
-
-      const waitInteraction = runWaitJob([
-        "--job", dispatched.job_id,
-        "--conversation", identity,
-        "--after-seq", String(dispatched.eventSeq),
-        "--event-dir", f.eventDir,
-      ]);
+      assert.equal(dispatched.eventSeq, undefined);
+      assert.equal(dispatched.eventFile, undefined);
+      assert.ok(dispatched.waitCommand.includes("--data-dir"));
+      assert.doesNotMatch(dispatched.waitCommand, /--after-seq|--event-dir|--timeout/);
+      const waitInteraction = runWaitJob(waitArgs(f, dispatched));
       await delay(50);
       await c.sendControl({ action: "question", ...activeIds(dispatched), label: "async_choice", requestId: 95 });
       const woken1 = await waitInteraction;
@@ -426,14 +426,8 @@ const tests = {
         async: true,
       });
       assert.equal(replied.status, "running");
-      assert.ok(replied.eventSeq > dispatched.eventSeq);
-
-      const waitTerminal = runWaitJob([
-        "--job", dispatched.job_id,
-        "--conversation", identity,
-        "--after-seq", String(replied.eventSeq),
-        "--event-dir", f.eventDir,
-      ]);
+      assert.equal(replied.waitCommand, dispatched.waitCommand);
+      const waitTerminal = runWaitJob(waitArgs(f, replied));
       await delay(50);
       await finish(c, dispatched, { text: "ASYNC_DONE" });
       const woken2 = await waitTerminal;
@@ -448,28 +442,91 @@ const tests = {
       assert.equal(saved.eventFile, undefined);
       assert.equal(saved.eventSeq, undefined);
     }],
+    ["socket-wait-cancellation-isolation-and-fanout", async (f) => {
+      await f.withAppClient("socket-wait", { faults: { "turn/start": "hold" } }, async (client, c) => {
+        const active = await client.runTurn({ conversationId: identity, role: "dev", cwd: f.workspace, prompt: "WAIT", async: true });
+        const tracker = client.trackers.get(active.job_id);
+        const foreign = await runWaitJob(waitArgs(f, active, "different-conversation"));
+        assert.equal(foreign.body.code, "JOB_NOT_FOUND");
+        const timed = runWaitJob([...waitArgs(f, active), "--timeout", "0.25"]);
+        await until(() => tracker.waiters.size === 1, "waiter registered");
+        assert.equal((await timed).body.timedOut, true);
+        await until(() => tracker.waiters.size === 0, "disconnected waiter released");
+        const first = runWaitJob(waitArgs(f, active));
+        const second = runWaitJob(waitArgs(f, active));
+        await until(() => tracker.waiters.size === 2, "both waiters registered");
+        assert.deepEqual(readdirSync(f.eventDir), []);
+        await finish(c, active, { text: "BOTH_DONE" });
+        for (const reply of await Promise.all([first, second])) {
+          assert.equal(reply.code, 0, reply.stderr);
+          assert.equal(reply.body.finalMessage, "BOTH_DONE");
+        }
+        assert.equal(tracker.waiters.size, 0);
+        assert.deepEqual(readdirSync(f.eventDir), []);
+      });
+    }],
+    ["socket-wait-reconnects-once-without-redispatch", async (f) => {
+      await f.withAppClient("socket-recovery", { faults: { "turn/start": "hold" } }, async (client, c) => {
+        const active = await client.runTurn({ conversationId: identity, role: "dev", cwd: f.workspace, prompt: "RECONNECT", async: true });
+        const tracker = client.trackers.get(active.job_id);
+        const accepted = [];
+        const capture = ({ socket }) => accepted.push(socket);
+        const connections = channel("net.server.socket");
+        connections.subscribe(capture);
+        try {
+          const waiting = runWaitJob(waitArgs(f, active));
+          await until(() => accepted.length === 1 && tracker.waiters.size === 1, "first connection");
+          accepted[0].destroy();
+          await until(() => accepted.length === 2 && tracker.waiters.size === 1, "waiter reconnected");
+          const interrupted = runWaitJob(waitArgs(f, active));
+          await until(() => accepted.length === 3 && tracker.waiters.size === 2, "parallel connection");
+          accepted[2].destroy();
+          await until(() => accepted.length === 4 && tracker.waiters.size === 2, "parallel reconnect");
+          accepted[3].destroy();
+          const failed = await interrupted;
+          assert.equal(failed.body.code, "DISPATCH_UNKNOWN");
+          assert.equal(failed.body.requires_reconcile, true);
+          await finish(c, active, { text: "RECONNECTED" });
+          assert.equal((await waiting).body.finalMessage, "RECONNECTED");
+          assert.equal(accepted.length, 4);
+          assert.equal(c.trace().filter((r) => r.direction === "in" && r.message.method === "turn/start").length, 1);
+        } finally {
+          connections.unsubscribe(capture);
+        }
+      });
+    }],
+    ["socket-wait-terminal-storage-error-is-visible", async (f) => {
+      await f.withAppClient("socket-storage", { faults: { "turn/start": "hold" } }, async (client, c) => {
+        const active = await client.runTurn({ conversationId: identity, role: "dev", cwd: f.workspace, prompt: "STORAGE", async: true });
+        const tracker = client.trackers.get(active.job_id);
+        const waiting = runWaitJob(waitArgs(f, active));
+        await until(() => tracker.waiters.size === 1, "storage waiter registered");
+        const mutate = client.store.mutate;
+        try {
+          client.store.mutate = async () => { throw new Error("fixture write failed"); };
+          await finish(c, active, { text: "RECOVERED" });
+          const failed = await waiting;
+          assert.equal(failed.code, 1);
+          assert.equal(failed.body.code, "STORAGE_UNAVAILABLE");
+          assert.equal(failed.body.requires_reconcile, true);
+        } finally {
+          client.store.mutate = mutate;
+        }
+        assert.equal((await client.result(identity, active.job_id)).finalMessage, "RECOVERED");
+      });
+    }],
     ["wait-job-already-terminal-and-owner-exit", async (f) => {
       const c = f.start("async-edge", { faults: { "turn/start": ["normal", "hold"] } });
       const quick = await turn(c, f, "QUICK_DONE");
       assert.equal(quick.status, "completed");
-      const immediate = await runWaitJob([
-        "--job", quick.job_id,
-        "--conversation", identity,
-        "--after-seq", "999",
-        "--event-dir", f.eventDir,
-      ]);
+      const immediate = await runWaitJob(waitArgs(f, quick));
       assert.equal(immediate.code, 0, immediate.stderr);
       assert.equal(immediate.body.status, "completed");
       assert.equal(immediate.body.finalMessage, "QUICK_DONE");
 
       const held = await turn(c, f, "CRASH_OWNER", { async: true });
       assert.equal(held.status, "running");
-      const waiting = runWaitJob([
-        "--job", held.job_id,
-        "--conversation", identity,
-        "--after-seq", String(held.eventSeq),
-        "--event-dir", f.eventDir,
-      ]);
+      const waiting = runWaitJob(waitArgs(f, held));
       await delay(50);
       await f.stop(c.mcp);
       const crashed = await waiting;
@@ -492,12 +549,7 @@ const tests = {
         context_files: ["/repo/other.md"],
       })), ["IDEMPOTENCY_CONFLICT"]);
 
-      const waiting = runWaitJob([
-        "--job", dispatched.job_id,
-        "--conversation", identity,
-        "--after-seq", String(dispatched.eventSeq),
-        "--event-dir", f.eventDir,
-      ]);
+      const waiting = runWaitJob(waitArgs(f, dispatched));
       await delay(50);
 
       const longText = "H".repeat(6000);

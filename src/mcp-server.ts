@@ -20,7 +20,7 @@ import {
   type ContractRecord,
 } from "./convergence.js";
 import { jobs } from "./job-store.js";
-import { pruneOldJobEvents } from "./job-events.js";
+import { pruneOldOutputs } from "./job-events.js";
 import { DEFAULT_EXPERIMENTAL_CONFIG, type RoutingTierOverride } from "./model-router.js";
 import {
   listTasksSummary,
@@ -1289,7 +1289,7 @@ async function handleRpcMessage(msg: Record<string, unknown>): Promise<void> {
 }
 
 export function startMcpServer(): void {
-  pruneOldJobEvents();
+  pruneOldOutputs();
   void serverClient.store.mutate(pruneDeadPendingInteractions, (removed) => removed > 0).catch((error) => {
     process.stderr.write("[codex-orchestrator] Could not prune stale interactions: " + String(error) + "\n");
   });

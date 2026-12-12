@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { CodexAppServerClient } from "./app-server-client.js";
 import { OrchestratorError } from "./app-server-transport.js";
 import { isRecord, resolveDataDir } from "./config.js";
-import { pruneOldJobEvents } from "./job-events.js";
+import { pruneOldOutputs } from "./job-events.js";
 import { handleToolCall } from "./mcp-server.js";
 
 export function resolveBrokerSocketPath(): string {
@@ -120,7 +120,7 @@ export interface BrokerHandle {
 }
 
 export async function startBrokerServer(socketPath = resolveBrokerSocketPath()): Promise<BrokerHandle> {
-  pruneOldJobEvents();
+  pruneOldOutputs();
   const unix = process.platform !== "win32";
   if (unix) {
     let previous: BigIntStats | undefined;

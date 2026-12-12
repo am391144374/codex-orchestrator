@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
+import { exec } from "node:child_process";
+import { promisify } from "node:util";
 import { linkSync, unlinkSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { startBrokerServer } from "../dist/broker.js";
@@ -367,6 +369,8 @@ export async function runStageCTests(McpClient) {
         assert.equal(started.status, "running");
         await mcp1.close(); // Client #1 exits completely!
 
+        // The returned shell command must reach the broker without inheriting its PLUGIN_DATA.
+        const background = promisify(exec)(started.waitCommand, { timeout: 5000 });
         // Complete turn in mock app-server while NO MCP stdio process is connected
         appendFileSync(
           brokerControl,
@@ -378,6 +382,8 @@ export async function runStageCTests(McpClient) {
           }) + "\n"
         );
 
+        const { stdout } = await background;
+        assert.equal(JSON.parse(stdout).finalMessage, "BROKER_SURVIVED_DISCONNECT");
         // Fresh MCP client #2 connects to the same broker and reads the completed result
         const mcp2 = new McpClient(proxyEnv);
         try {

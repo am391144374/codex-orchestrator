@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { CodexAppServerClient } from "./app-server-client.js";
 import { OrchestratorError } from "./app-server-transport.js";
 import { isRecord, resolveDataDir } from "./config.js";
-import { pruneOldJobEvents } from "./job-events.js";
+import { pruneOldOutputs } from "./job-events.js";
 import { handleToolCall } from "./mcp-server.js";
 export function resolveBrokerSocketPath() {
     const explicit = process.env.CODEX_ORCHESTRATOR_BROKER_SOCKET?.trim();
@@ -101,7 +101,7 @@ export function sameSocketInode(socketPath, expected) {
     }
 }
 export async function startBrokerServer(socketPath = resolveBrokerSocketPath()) {
-    pruneOldJobEvents();
+    pruneOldOutputs();
     const unix = process.platform !== "win32";
     if (unix) {
         let previous;
