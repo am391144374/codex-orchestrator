@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Codex Monitor</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script>
+</head>
+<body>
+<header>
+  <strong><svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#aa9aff"/><path d="m8 10 6 6-6 6m9-1h7" fill="none" stroke="#1d1746" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.8"/></svg>Codex Monitor</strong>
+  <nav><button id="tasks" class="selected" data-icon="pulse">任务监控</button><button id="models" data-icon="layers">模型与路由</button><button id="workflows" data-icon="branch">开发流程</button></nav>
+  <span id="link" class="badge">连接中</span>
+</header>
+<div id="notice" role="alert" hidden></div>
+<main id="workspace">
+  <aside>
+    <div class="line"><h2>任务列表</h2><small id="total"></small></div>
+    <label class="search" data-icon="search"><input id="query" type="search" placeholder="搜索项目、角色或任务 ID" aria-label="搜索任务"></label>
+    <div class="tabs"><button data-filter="all" class="selected">全部</button><button data-filter="live">进行中</button><button data-filter="attention">需关注</button></div>
+    <div id="list"></div>
+  </aside>
+  <section id="details"></section>
+</main>
+<main id="preferences" class="page" hidden>
+  <div class="line heading"><div><h1>模型与路由</h1><p id="catalogStatus">配置新线程使用的模型与推理强度，已有线程保留绑定模型。</p></div>
+    <div class="actions"><button id="catalog" data-icon="refresh">读取模型</button><button id="saveModels" class="primary" data-icon="check">保存配置</button></div>
+  </div>
+  <div class="columns">
+    <section class="panel"><h2 data-icon="layers">角色默认值</h2><p>未命中分级规则时，按角色选择模型。</p><div id="roles"></div></section>
+    <section class="panel" id="routing">
+      <div class="line"><h2 data-icon="branch">分级路由</h2><label class="switch"><input type="checkbox" id="adaptive">启用</label></div>
+      <p>指定任务难度后，优先使用对应配置。</p><div id="tiers"></div>
+    </section>
+  </div>
+  <section class="panel preview"><h2 data-icon="pulse">路由预览</h2>
+    <div class="routePick"><select id="previewRole" aria-label="预览角色"></select><span>＋</span><select id="previewTier" aria-label="预览分级"></select></div>
+    <span class="arrow">→</span><strong id="resolved"></strong>
+  </section>
+  <small>预览按当前选择计算。流程阶段可分别覆盖模型和速度，加速档位取决于实际使用的模型。</small>
+</main>
+<main id="flows" class="page" hidden>
+  <div class="line heading"><div><h1>开发流程</h1><p>为新任务选择流程。已登记的任务继续使用原配置。</p></div>
+    <div class="actions"><span id="dirty" hidden>未保存</span><button class="primary" id="saveFlows" data-icon="check">保存流程</button></div>
+  </div>
+  <section class="panel assignment">
+    <label>选择方式<select id="selection"></select></label>
+    <div id="mapping"></div><small id="selectionNote"></small>
+  </section>
+  <div class="editor">
+    <section class="panel library"><div class="line"><h2>流程模式</h2><button id="newFlow" data-icon="plus" class="text">新增</button></div><div id="profiles"></div></section>
+    <section class="panel settings">
+      <div class="line"><label class="name" data-icon="edit"><input id="flowName" aria-label="模式名称" maxlength="64" placeholder="输入模式名称"></label>
+        <div class="actions"><button class="text" id="copyFlow" data-icon="copy">复制</button><button class="text" id="deleteFlow" data-icon="trash">删除</button></div>
+      </div>
+      <div id="flowPreview" aria-label="流程预览"></div>
+      <div class="controls">
+        <label class="switch">先只读调研<input id="researchFirst" type="checkbox"></label>
+        <label class="switch">独立审查<input id="reviewOn" type="checkbox"></label>
+        <div class="counter">审查上限<span><button data-step="-1" aria-label="减少审查轮数">−</button><input id="maxReviews" aria-label="审查轮数" type="number" min="1" step="1"><button data-step="1" aria-label="增加审查轮数">+</button></span></div>
+        <div class="counter">修复上限<span><button data-step="-1" aria-label="减少修复轮数">−</button><input id="maxFixes" aria-label="修复轮数" type="number" min="0" step="1"><button data-step="1" aria-label="增加修复轮数">+</button></span></div>
+      </div>
+      <small id="flowHint"></small>
+      <div class="line stageTitle"><h2>阶段模型与速度</h2><div class="actions"><button id="inherit" class="text">全部继承</button><button class="text" id="flowCatalog" data-icon="refresh">读取模型</button></div></div>
+      <div id="stageModels"></div>
+    </section>
+  </div>
+</main>
+<div id="toast" role="status" hidden></div>
+</body></html>

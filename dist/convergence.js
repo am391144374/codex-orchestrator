@@ -5,6 +5,7 @@ import { isRecord, ownValue } from "./config.js";
 import { samePath } from "./filesystem-path.js";
 import { validTaskMap } from "./task-manager.js";
 import { captureWorkspaceSnapshot, matchesExpectedScope, validWorkspaceSnapshot } from "./workspace-scope.js";
+import { validSnapshot } from "./workflow.js";
 const VALID_PURPOSES = ["research", "implement", "fix", "review"];
 const VALID_DECISIONS = ["ACCEPT", "REJECT", "DEFER", "NEEDS_EVIDENCE"];
 const VALID_SEVERITIES = ["P0", "P1", "P2", "P3"];
@@ -36,6 +37,7 @@ export function canonicalContractHash(input) {
         acceptance: input.acceptance.map((item) => item.trim()),
         ...(input.acceptanceCommands && { acceptance_commands: Object.entries(input.acceptanceCommands).sort() }),
         ...(input.reviewRequired !== undefined && { review_required: input.reviewRequired }),
+        ...(input.workflow && { workflow: input.workflow }),
         expected_scope: input.expectedScope.map((item) => item.trim()),
         non_goals: input.nonGoals.map((item) => item.trim()),
     };
@@ -429,6 +431,8 @@ function validContractRecord(key, value) {
     if (value.supersedesNote !== undefined && typeof value.supersedesNote !== "string")
         return false;
     if (value.reviewRequired !== undefined && typeof value.reviewRequired !== "boolean")
+        return false;
+    if (value.workflow !== undefined && (!validSnapshot(value.workflow) || value.reviewRequired !== (value.workflow.maxReviews > 0)))
         return false;
     if (value.acceptanceCommands !== undefined && (!isRecord(value.acceptanceCommands) ||
         !Object.values(value.acceptanceCommands).every((command) => typeof command === "string" && command.trim())))

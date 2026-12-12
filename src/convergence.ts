@@ -8,6 +8,8 @@ import type { StoredJob } from "./job-store.js";
 import { validTaskMap, type TaskLifecycleRecord } from "./task-manager.js";
 import { captureWorkspaceSnapshot, matchesExpectedScope, validWorkspaceSnapshot, type WorkspaceSnapshot } from "./workspace-scope.js";
 
+import { validSnapshot, type WorkflowSnapshot } from "./workflow.js";
+
 export type JobPurpose = "research" | "implement" | "fix" | "review";
 export type FindingDecision = "ACCEPT" | "REJECT" | "DEFER" | "NEEDS_EVIDENCE";
 export type FindingSeverity = "P0" | "P1" | "P2" | "P3";
@@ -29,6 +31,7 @@ export interface ContractRecord {
   acceptance: string[];
   acceptanceCommands?: Record<string, string>;
   reviewRequired?: boolean;
+  workflow?: WorkflowSnapshot;
   expectedScope: string[];
   nonGoals: string[];
   canonicalCwd: string;
@@ -115,6 +118,7 @@ export function canonicalContractHash(input: {
   acceptance: readonly string[];
   acceptanceCommands?: Record<string, string>;
   reviewRequired?: boolean;
+  workflow?: WorkflowSnapshot;
   expectedScope: readonly string[];
   nonGoals: readonly string[];
 }): string {
@@ -127,6 +131,7 @@ export function canonicalContractHash(input: {
     acceptance: input.acceptance.map((item) => item.trim()),
     ...(input.acceptanceCommands && { acceptance_commands: Object.entries(input.acceptanceCommands).sort() }),
     ...(input.reviewRequired !== undefined && { review_required: input.reviewRequired }),
+    ...(input.workflow && { workflow: input.workflow }),
     expected_scope: input.expectedScope.map((item) => item.trim()),
     non_goals: input.nonGoals.map((item) => item.trim()),
   };
@@ -580,6 +585,7 @@ function validContractRecord(key: string, value: unknown): boolean {
   }
   if (value.supersedesNote !== undefined && typeof value.supersedesNote !== "string") return false;
   if (value.reviewRequired !== undefined && typeof value.reviewRequired !== "boolean") return false;
+  if (value.workflow !== undefined && (!validSnapshot(value.workflow) || value.reviewRequired !== (value.workflow.maxReviews > 0))) return false;
   if (value.acceptanceCommands !== undefined && (!isRecord(value.acceptanceCommands) ||
       !Object.values(value.acceptanceCommands).every((command) => typeof command === "string" && command.trim()))) return false;
   return true;

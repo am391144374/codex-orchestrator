@@ -6,7 +6,8 @@
         "${PLUGIN_ROOT}/dist/mcp-server.js"
       ],
       "env": {
-        "CODEX_BIN": "codex"
+        "CODEX_BIN": "codex",
+        "CODEX_ORCHESTRATOR_USE_BROKER": "1"
       }
     }
   }

@@ -1,7 +1,14 @@
 import type { RoleConfig } from "./config.js";
 import type { TaskRiskTier } from "./task-manager.js";
 
+export type ServiceTier = "default" | "priority" | "ultrafast";
+
+export function isServiceTier(value: unknown): value is ServiceTier {
+  return value === "default" || value === "priority" || value === "ultrafast";
+}
+
 export interface RoutingTierOverride {
+  serviceTier?: ServiceTier;
   model?: string;
   reasoningEffort?: string | null;
 }
@@ -52,6 +59,7 @@ export function resolveTurnRouting(
     roleConfig: {
       ...baseRole,
       model: nextModel,
+      ...(tierOverride.serviceTier && { serviceTier: tierOverride.serviceTier }),
       reasoningEffort: nextEffort,
     },
     effortOverride: nextEffort,

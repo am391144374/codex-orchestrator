@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
 export const OPT_OUT_NOTIFICATION_METHODS = [
     "item/agentMessage/delta",
     "item/plan/delta",
@@ -91,7 +93,7 @@ export class AppServerTransport {
         this.generation = generation;
         this.onMessage = onMessage;
         this.onLoss = onLoss;
-        const command = process.env.CODEX_APP_SERVER_CMD || config.codexBin;
+        let command = process.env.CODEX_APP_SERVER_CMD || config.codexBin;
         let args = ["app-server", "--listen", "stdio://"];
         try {
             const override = JSON.parse(process.env.CODEX_APP_SERVER_ARGS || "null");
@@ -101,7 +103,25 @@ export class AppServerTransport {
         catch {
             // Keep the default invocation for an invalid override.
         }
-        this.child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
+        // npm on Windows installs a .cmd shim. Run its official Node entry point without a shell.
+        if (process.platform === "win32" && /^(codex|codex\.exe|codex\.cmd)$/i.test(command)) {
+            for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
+                if (!path.isAbsolute(directory))
+                    continue;
+                const exe = path.join(directory, "codex.exe");
+                if (existsSync(exe)) {
+                    command = exe;
+                    break;
+                }
+                const cli = path.join(directory, "node_modules", "@openai", "codex", "bin", "codex.js");
+                if (existsSync(cli) && existsSync(path.join(directory, "codex.cmd"))) {
+                    command = process.execPath;
+                    args.unshift(cli);
+                    break;
+                }
+            }
+        }
+        this.child = spawn(command, args, { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
         this.child.on("error", (error) => this.lost(error.message));
         this.child.once("exit", (code, signal) => this.drainOutput("App Server exited (" + (signal ?? code) + ")"));
         this.child.once("close", () => this.lost("App Server closed"));

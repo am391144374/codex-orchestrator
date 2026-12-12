@@ -1,3 +1,6 @@
+export function isServiceTier(value) {
+    return value === "default" || value === "priority" || value === "ultrafast";
+}
 export const DEFAULT_EXPERIMENTAL_CONFIG = {
     dynamicToolsHandoff: false,
     adaptiveModelRouting: false,
@@ -21,6 +24,7 @@ export function resolveTurnRouting(baseRole, riskTier, experimental) {
         roleConfig: {
             ...baseRole,
             model: nextModel,
+            ...(tierOverride.serviceTier && { serviceTier: tierOverride.serviceTier }),
             reasoningEffort: nextEffort,
         },
         effortOverride: nextEffort,

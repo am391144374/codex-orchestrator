@@ -1,3 +1,4 @@
+import { fork } from "node:child_process";
 import net from "node:net";
 import readline from "node:readline";
 import { OrchestratorError } from "./app-server-transport.js";
@@ -41,9 +42,11 @@ export function brokerRequest(socketPath, method, params = {}, timeoutMs = 120_0
                 finish(err instanceof Error ? err : new Error(String(err)));
             }
         });
-        socket.on("error", (err) => {
+        const onError = (err) => {
             finish(new OrchestratorError("TRANSPORT_LOST", `Broker connection failed (${socketPath}): ${err.message}`, true));
-        });
+        };
+        rl.on("error", onError);
+        socket.on("error", onError);
         socket.on("close", () => {
             if (!settled) {
                 finish(new OrchestratorError("TRANSPORT_LOST", `Broker closed connection before replying to ${method}`, true));
@@ -53,6 +56,36 @@ export function brokerRequest(socketPath, method, params = {}, timeoutMs = 120_0
             socket.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
         });
     });
+}
+// Probe only the control channel. Never retry a submitted tool call.
+export async function ensureBroker(socketPath) {
+    try {
+        await brokerRequest(socketPath, "ping", {}, 2000);
+        return;
+    }
+    catch (error) {
+        if (!(error instanceof OrchestratorError) || error.code !== "TRANSPORT_LOST" || !/ENOENT|ECONNREFUSED/.test(error.message))
+            throw error;
+    }
+    const child = fork(new URL("./broker.js", import.meta.url), [], {
+        detached: true, windowsHide: true, stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: [],
+        env: { ...process.env, CODEX_ORCHESTRATOR_BROKER_SOCKET: socketPath },
+    });
+    try {
+        await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error("Broker startup timed out")), 10000);
+            const finish = () => { clearTimeout(timer); resolve(); };
+            child.once("error", (error) => { clearTimeout(timer); reject(error); });
+            child.once("message", finish);
+            child.once("exit", finish); // A concurrent launcher may have won the bind.
+        });
+    }
+    finally {
+        if (child.connected)
+            child.disconnect();
+        child.unref();
+    }
+    await brokerRequest(socketPath, "ping", {}, 2000);
 }
 export async function callToolViaBroker(socketPath, name, args) {
     const result = await brokerRequest(socketPath, "tools/call", { name, arguments: args });

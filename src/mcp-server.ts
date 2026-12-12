@@ -4,7 +4,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { CodexAppServerClient } from "./app-server-client.js";
 import { OrchestratorError } from "./app-server-transport.js";
-import { callToolViaBroker } from "./broker-client.js";
+import { callToolViaBroker, ensureBroker } from "./broker-client.js";
 import { resolveBrokerSocketPath } from "./broker.js";
 import {
   adjudicationKey,
@@ -20,8 +20,9 @@ import {
   type ContractRecord,
 } from "./convergence.js";
 import { jobs } from "./job-store.js";
+import { DEFAULT_WORKFLOWS, selectWorkflow, validWorkflows, workflowHistory, workflowProgress } from "./workflow.js";
 import { pruneOldOutputs } from "./job-events.js";
-import { DEFAULT_EXPERIMENTAL_CONFIG, type RoutingTierOverride } from "./model-router.js";
+import { DEFAULT_EXPERIMENTAL_CONFIG, isServiceTier, type RoutingTierOverride } from "./model-router.js";
 import {
   listTasksSummary,
   parseRiskTier,
@@ -252,6 +253,7 @@ const TOOLS = [
         acceptance: { type: "array", items: { type: "string" }, description: "Acceptance criteria list for action=set_contract." },
         acceptance_commands: { type: "object", description: "Exact required commands keyed by acceptance criterion." },
         review_required: { type: "boolean" },
+        workflow_id: { type: "string", description: "Optional named workflow ID or auto for set_contract. Omit to use the configured selection." },
         expected_scope: { type: "array", items: { type: "string" }, description: "Expected relative paths/prefixes for action=set_contract." },
         non_goals: { type: "array", items: { type: "string" }, description: "Explicit non-goals/hard constraints for action=set_contract." },
         supersedes_version: { type: "integer", description: "Prior version superseded by this contract version." },
@@ -337,20 +339,24 @@ const TOOLS = [
             "set_high_risk_patterns",
             "set_auto_approve",
             "set_experimental",
+            "set_workflows",
           ],
         },
         role: { type: "string", description: "Role name for set_role (e.g. dev, review, research)." },
         model: { type: "string", description: "Model id for set_role." },
         reasoning_effort: { type: "string", description: "Reasoning effort for set_role." },
+        service_tier: { type: "string", enum: ["inherit", "default", "priority", "ultrafast"],
+          description: "Speed for set_role. inherit clears the override, default forces standard, priority selects Fast." },
         sandbox: { type: "string", enum: ["read-only", "workspace-write", "danger-full-access"] },
         approval_policy: { type: "string", enum: ["untrusted", "on-request", "never"] },
         default_enabled: { type: "boolean" },
         workspace: { type: "string" },
         patterns: { type: "array", items: { type: "string" } },
         auto_approve_non_high_risk: { type: "boolean" },
+        workflows: { type: "object", description: "Workflow selection, difficulty mapping and named profiles for set_workflows." },
         dynamic_tools_handoff: { type: "boolean", description: "Enable experimental dynamicTools mid-turn handoff (default false)." },
         adaptive_model_routing: { type: "boolean", description: "Enable experimental risk-tier adaptive effort/model routing (default false)." },
-        routing_tiers: { type: "object", description: "Optional per-tier overrides { simple?, normal?, complex?: { model?, reasoningEffort? } }." },
+        routing_tiers: { type: "object", description: "Optional per-tier overrides { simple?, normal?, complex?: { model?, reasoningEffort?, serviceTier? } }." },
       },
       required: ["action"],
     },
@@ -536,6 +542,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         explicitEnabled: conv?.enabled ?? null,
         cwd: conv?.cwd ?? null,
         configuredRoles: config.roles,
+        workflows: config.workflows ?? DEFAULT_WORKFLOWS,
         roles: rolesSummary,
         pendingInteractions: answerableInteractions(state, sessionId),
         ...(managed && {
@@ -548,6 +555,8 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
             baselineFingerprint: managed.baseline?.fingerprint ?? null,
             lastVerifiedFingerprint: managed.lastVerifiedFingerprint ?? null,
             sameFailureStreak: managed.sameFailureStreak ?? 0,
+            workflow: workflowProgress(Object.values(jobs(state)), sessionId, managed, managed.activeTaskId && managed.activeVersion
+              ? ownValue(managed.contracts, contractKey(managed.activeTaskId, managed.activeVersion)) : undefined),
             contractCount: Object.keys(managed.contracts).length,
             adjudicationCount: Object.keys(managed.adjudications).length,
             ...(args.include_adjudications === true && {
@@ -654,24 +663,9 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
             })()
           : undefined;
       const supersedesNote = optionalString(args, "supersedes_note")?.trim();
-      const riskTier = parseRiskTier(args.risk_tier);
-      if (reviewRequired === false && riskTier !== "simple") {
-        throw new OrchestratorError("INVALID_ARGUMENT", "Only simple contracts can opt out of independent Review");
-      }
+      const requestedTier = parseRiskTier(args.risk_tier);
+      const requestedFlow = optionalString(args, "workflow_id")?.trim();
       const refreshBaseline = args.refresh_baseline === true;
-      const contentHash = canonicalContractHash({
-        taskId,
-        version,
-        supersedesVersion,
-        supersedesNote,
-        goal,
-        acceptance,
-        acceptanceCommands: commands,
-        reviewRequired,
-        expectedScope,
-        nonGoals,
-      });
-
       let registered = false;
       return client.store.mutate((st) => {
         const conv = getOrCreateConversation(st, sessionId);
@@ -692,6 +686,23 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         }
         const key = contractKey(taskId, version);
         const existing = ownValue(managed.contracts, key);
+        // Replay the original policy even if the user has edited or deleted the template.
+        const workflow = existing ? existing.workflow : selectWorkflow(loadConfig().workflows ?? DEFAULT_WORKFLOWS,
+          requestedFlow, requestedTier, goal, expectedScope, acceptance);
+        if (existing && ((requestedFlow && requestedFlow !== "auto" && requestedFlow !== workflow?.id) ||
+            (requestedTier && workflow && requestedTier !== workflow.tier))) {
+          throw new OrchestratorError("CONTRACT_VERSION_CONFLICT", "Workflow and risk tier are fixed for this contract version");
+        }
+        const riskTier = workflow?.tier ?? requestedTier;
+        if (workflow && reviewRequired !== undefined && reviewRequired !== (workflow.maxReviews > 0)) {
+          throw new OrchestratorError("INVALID_ARGUMENT", "review_required conflicts with the selected workflow. Choose a matching profile.");
+        }
+        if (!workflow && reviewRequired === false && riskTier !== "simple") {
+          throw new OrchestratorError("INVALID_ARGUMENT", "Only simple contracts can opt out of independent Review");
+        }
+        const required = workflow ? workflow.maxReviews > 0 : reviewRequired;
+        const contentHash = canonicalContractHash({ taskId, version, supersedesVersion, supersedesNote, goal, acceptance,
+          acceptanceCommands: commands, reviewRequired: required, workflow, expectedScope, nonGoals });
         if (existing) {
           if (existing.contentHash !== contentHash || !samePath(existing.canonicalCwd, targetCwd)) {
             throw new OrchestratorError(
@@ -714,7 +725,8 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
             goal,
             acceptance,
             ...(commands && { acceptanceCommands: commands }),
-            ...(reviewRequired !== undefined && { reviewRequired }),
+            ...(required !== undefined && { reviewRequired: required }),
+            ...(workflow && { workflow }),
             expectedScope,
             nonGoals,
             canonicalCwd: targetCwd,
@@ -734,6 +746,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
             conversationId: sessionId, managedEnabled: managed.enabled,
             contract_ref: { task_id: taskId, version, content_hash: contentHash },
             task: { task_id: taskId, phase: existingTask.phase, risk_tier: existingTask.riskTier },
+            workflow: workflowProgress(Object.values(jobs(st)), sessionId, managed, existing),
             baseline: baseline && { ...baseline, preExistingDirtyFiles: Object.keys(baseline.files).sort() },
           };
         }
@@ -763,6 +776,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
           managedEnabled: true,
           contract_ref: { task_id: taskId, version, content_hash: contentHash },
           task: { task_id: taskRecord.taskId, phase: taskRecord.phase, risk_tier: taskRecord.riskTier },
+          workflow: workflowProgress(Object.values(jobs(st)), sessionId, managed, savedRecord),
           baseline: {
             canonicalCwd: managed.baseline.canonicalCwd,
             isGit: managed.baseline.isGit,
@@ -953,6 +967,8 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
           },
           phase: switched.phase,
           risk_tier: switched.riskTier,
+          workflow: workflowProgress(Object.values(jobs(st)), sessionId, managed!,
+            ownValue(managed!.contracts, contractKey(switched.taskId, switched.activeVersion))),
         };
       });
     }
@@ -971,8 +987,11 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         if (!managed || !taskId) throw new OrchestratorError("TASK_NOT_FOUND", "No active task to update");
         const task = ownValue(managed.tasks, taskId);
         if (!task) throw new OrchestratorError("TASK_NOT_FOUND", `Task ${taskId} not found`);
+        const contract = ownValue(managed.contracts, contractKey(taskId, task.activeVersion));
+        if (contract?.workflow && nextRiskTier && nextRiskTier !== contract.workflow.tier) {
+          throw new OrchestratorError("CONTRACT_VERSION_CONFLICT", "Register a new contract version to change the workflow tier");
+        }
         if (nextPhase === "completed") {
-          const contract = ownValue(managed.contracts, contractKey(taskId, task.activeVersion));
           const fingerprint = optionalString(args, "target_fingerprint");
           const devJobId = optionalString(args, "implementation_job_id");
           const reviewJobId = optionalString(args, "review_job_id");
@@ -999,7 +1018,16 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
               (item.decision === "ACCEPT" && (!item.closed || item.contractVersion !== contract.version || item.targetFingerprint !== fingerprint)))) {
             throw new OrchestratorError("EVIDENCE_REQUIRED", "Unresolved findings require current evidence and adjudication");
           }
-          if (reviewJobId || task.riskTier !== "simple" || (nextRiskTier && nextRiskTier !== "simple") || contract.reviewRequired !== false) {
+          if (contract.workflow) {
+            const { lastDev, reviews } = workflowHistory(Object.values(jobs(st)), sessionId, contract);
+            const latestReview = reviews.at(-1);
+            if (devJobId !== lastDev?.jobId || (contract.reviewRequired && (!latestReview || latestReview.jobId !== reviewJobId ||
+                (latestReview.acceptedSeq ?? 0) <= (devJob.acceptedSeq ?? 0)))) {
+              throw new OrchestratorError("EVIDENCE_REQUIRED", "Use the latest implementation and a review after its last change");
+            }
+          }
+          if (reviewJobId || contract.reviewRequired !== false || (!contract.workflow &&
+              (task.riskTier !== "simple" || (nextRiskTier && nextRiskTier !== "simple")))) {
             const review = reviewJobId ? ownValue(jobs(st), reviewJobId) : undefined;
             if (!review || review.conversationId !== sessionId || review.contractRef?.content_hash !== contract.contentHash ||
                 review.kind !== "review" || review.phase !== "terminal" || review.result?.status !== "completed" ||
@@ -1045,6 +1073,8 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         upgradeInfo: m.upgradeInfo,
         defaultReasoningEffort: m.defaultReasoningEffort,
         supportedReasoningEfforts: m.supportedReasoningEfforts.map((e) => e.reasoningEffort),
+        serviceTiers: m.serviceTiers?.map(t => t.id) ?? m.additionalSpeedTiers ?? [],
+        defaultServiceTier: m.defaultServiceTier ?? null,
       })),
     };
   }
@@ -1052,7 +1082,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
   if (name === "codex_config") {
     const action = String(args.action || "");
     if (action === "get") {
-      return { configPath: getConfigPath(), statePath: getStatePath(), config };
+      return { configPath: getConfigPath(), statePath: getStatePath(), config: { ...config, workflows: config.workflows ?? DEFAULT_WORKFLOWS } };
     }
 
     if (action === "set_role") {
@@ -1062,6 +1092,10 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         throw new OrchestratorError("INVALID_ARGUMENT", "Invalid role sandbox or approval policy");
       }
       if (args.reasoning_effort !== undefined) requiredString(args, "reasoning_effort");
+      const serviceTier = args.service_tier;
+      if (serviceTier !== undefined && serviceTier !== "inherit" && !isServiceTier(serviceTier)) {
+        throw new OrchestratorError("INVALID_ARGUMENT", "Invalid service_tier");
+      }
       const model = typeof args.model === "string" && args.model.trim()
         ? await resolveModelIdCaseInsensitive(args.model.trim(), client) : undefined;
       return client.store.locked(() => {
@@ -1075,6 +1109,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         };
         const roleConfig = {
           model: model?.resolved ?? prev.model,
+          serviceTier: serviceTier === "inherit" ? undefined : serviceTier ?? prev.serviceTier,
           reasoningEffort: typeof args.reasoning_effort === "string" ? args.reasoning_effort : prev.reasoningEffort ?? "high",
           sandbox: (typeof args.sandbox === "string" ? args.sandbox : prev.sandbox) as SandboxMode,
           approvalPolicy: (typeof args.approval_policy === "string" ? args.approval_policy : prev.approvalPolicy) as ApprovalPolicy,
@@ -1127,6 +1162,17 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
       });
     }
 
+    if (action === "set_workflows") {
+      const workflows = args.workflows;
+      if (!validWorkflows(workflows)) throw new OrchestratorError("INVALID_ARGUMENT", "Invalid profiles, limits or workflow selection");
+      return client.store.locked(() => {
+        const current = loadConfig();
+        current.workflows = workflows;
+        saveConfig(current);
+        return { workflows };
+      });
+    }
+
     if (action === "set_experimental") {
       return client.store.locked(() => {
         client.store.read();
@@ -1159,6 +1205,10 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
                 throw new OrchestratorError("INVALID_ARGUMENT", `routing_tiers.${tier}.model must be non-empty string`);
               }
               override.model = rawOverride.model.trim();
+            }
+            if (rawOverride.serviceTier !== undefined) {
+              if (!isServiceTier(rawOverride.serviceTier)) throw new OrchestratorError("INVALID_ARGUMENT", "Invalid routing serviceTier");
+              override.serviceTier = rawOverride.serviceTier;
             }
             if (rawOverride.reasoningEffort !== undefined) {
               if (rawOverride.reasoningEffort !== null && (typeof rawOverride.reasoningEffort !== "string" || !rawOverride.reasoningEffort.trim())) {
@@ -1231,7 +1281,9 @@ async function handleRpcMessage(msg: Record<string, unknown>): Promise<void> {
       try {
         const useBroker = Boolean(process.env.CODEX_ORCHESTRATOR_BROKER_SOCKET?.trim()) || process.env.CODEX_ORCHESTRATOR_USE_BROKER === "1";
         if (useBroker) {
-          const proxied = await callToolViaBroker(resolveBrokerSocketPath(), toolName, toolArgs);
+          const socket = resolveBrokerSocketPath();
+          if (process.env.CODEX_ORCHESTRATOR_USE_BROKER === "1") await ensureBroker(socket);
+          const proxied = await callToolViaBroker(socket, toolName, toolArgs);
           writeJsonLine({
             jsonrpc: "2.0",
             id,

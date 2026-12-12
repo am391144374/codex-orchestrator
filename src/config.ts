@@ -9,13 +9,16 @@ import { OrchestratorError } from "./app-server-transport.js";
 import { validContractRef, validJobPurpose, validManagedMap, type ConversationManagedState } from "./convergence.js";
 import { isPathWithinRoot } from "./filesystem-path.js";
 import type { JobSnapshot } from "./job-store.js";
-import { DEFAULT_EXPERIMENTAL_CONFIG, type ExperimentalConfig } from "./model-router.js";
+import { DEFAULT_EXPERIMENTAL_CONFIG, isServiceTier, type ExperimentalConfig, type ServiceTier } from "./model-router.js";
+
+import { validWorkflows, type WorkflowConfig } from "./workflow.js";
 
 export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
 export type ApprovalPolicy = "untrusted" | "on-request" | "never";
 
 export interface RoleConfig {
   model: string;
+  serviceTier?: ServiceTier;
   reasoningEffort?: string | null;
   sandbox: SandboxMode;
   approvalPolicy: ApprovalPolicy;
@@ -30,6 +33,7 @@ export interface OrchestratorConfig {
   roles: Record<string, RoleConfig>;
   highRiskCommandPatterns: string[];
   experimental?: ExperimentalConfig;
+  workflows?: WorkflowConfig;
 }
 
 export interface TokenUsageSnapshot {
@@ -47,6 +51,7 @@ export interface RoleSlot {
   role: string;
   threadId: string;
   model: string;
+  serviceTier?: ServiceTier;
   reasoningEffort: string | null;
   sandbox: SandboxMode;
   approvalPolicy: ApprovalPolicy;
@@ -106,7 +111,7 @@ export function clampTurnTimeoutSec(requested: number | undefined, fallback: num
 }
 
 export const DEFAULT_CONFIG: OrchestratorConfig = {
-  codexBin: "/usr/local/bin/codex",
+  codexBin: process.platform === "win32" ? "codex.exe" : "/usr/local/bin/codex",
   defaultEnabled: true,
   enabledWorkspaces: [],
   defaultTurnTimeoutSec: 60,
@@ -261,7 +266,7 @@ export function isApprovalPolicy(value: unknown): value is ApprovalPolicy {
 
 function validRole(value: unknown): boolean {
   return isRecord(value) && nonempty(value.model) && isSandboxMode(value.sandbox) &&
-    isApprovalPolicy(value.approvalPolicy) &&
+    isApprovalPolicy(value.approvalPolicy) && (value.serviceTier === undefined || isServiceTier(value.serviceTier)) &&
     (value.reasoningEffort === undefined || value.reasoningEffort === null ||
       value.reasoningEffort === "" || nonempty(value.reasoningEffort));
 }
@@ -325,6 +330,7 @@ export function loadConfig(): OrchestratorConfig {
   if (raw.roles !== undefined && (!isRecord(raw.roles) || !Object.values(raw.roles).every(validRole))) {
     invalidFile(filePath, "roles");
   }
+  if (raw.workflows !== undefined && !validWorkflows(raw.workflows)) invalidFile(filePath, "workflows");
   if (raw.experimental !== undefined) {
     if (!isRecord(raw.experimental)) invalidFile(filePath, "experimental");
     for (const flag of ["dynamicToolsHandoff", "adaptiveModelRouting"]) {
@@ -339,6 +345,7 @@ export function loadConfig(): OrchestratorConfig {
           invalidFile(filePath, "experimental.routingTiers." + tier);
         }
         if (entry.model !== undefined && !nonempty(entry.model)) invalidFile(filePath, "experimental.routingTiers." + tier + ".model");
+        if (entry.serviceTier !== undefined && !isServiceTier(entry.serviceTier)) invalidFile(filePath, "experimental.routingTiers." + tier + ".serviceTier");
         if (entry.reasoningEffort !== undefined && entry.reasoningEffort !== null && !nonempty(entry.reasoningEffort)) {
           invalidFile(filePath, "experimental.routingTiers." + tier + ".reasoningEffort");
         }
@@ -485,6 +492,8 @@ function validJob(id: string, value: unknown): boolean {
   if (value.turnId !== undefined && !nonempty(value.turnId)) return false;
   if (value.generation !== undefined && !positiveInteger(value.generation)) return false;
   if (value.contractRef !== undefined && !validContractRef(value.contractRef)) return false;
+  if (value.serviceTier !== undefined && !isServiceTier(value.serviceTier)) return false;
+  if (value.bindingRole !== undefined && !nonempty(value.bindingRole)) return false;
   if (value.reviewFingerprint !== undefined && (typeof value.reviewFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(value.reviewFingerprint))) return false;
   if (value.purpose !== undefined && !validJobPurpose(value.purpose)) return false;
   if (value.acceptedFindingIds !== undefined && (!Array.isArray(value.acceptedFindingIds) || !value.acceptedFindingIds.every(nonempty))) return false;
@@ -599,7 +608,7 @@ export function answerableInteractions(state: OrchestratorState, conversationId:
   const conversation = ownValue(state.conversations, conversationId);
   return (conversation?.pendingInteractions ?? []).filter((item) => {
     const job = item.jobId ? ownValue(state.jobs?.entries, item.jobId) : undefined;
-    const slot = ownValue(conversation?.roles, item.role);
+    const slot = ownValue(conversation?.roles, job?.bindingRole ?? item.role);
     return !!job && job.phase === "running" && job.conversationId === conversationId && job.role === item.role &&
       job.threadId === item.threadId && job.turnId === item.turnId && slot?.threadId === item.threadId &&
       job.generation === item.generation && job.owner.instanceId === item.ownerInstanceId &&

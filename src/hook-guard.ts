@@ -122,7 +122,10 @@ export function evaluateHook(stage: string, input: HookPayload): Record<string, 
     const message = roles
       ? "Codex delegation is enabled. Bound roles " + roles + ". Use the codex-orchestrator Skill."
       : "Codex delegation is enabled. Use the codex-orchestrator Skill to start a role thread.";
-    return { injectSteps: [{ systemMessage: { systemMessage: message } }] };
+    const workflow = config.workflows && config.workflows.selection !== "off"
+      ? " Development workflows enabled. Register each development task with codex_session set_contract before dispatch and follow the returned workflow."
+      : "";
+    return { injectSteps: [{ systemMessage: { systemMessage: message + workflow } }] };
   }
 
   if (stage === "pre-invocation") {

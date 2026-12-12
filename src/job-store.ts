@@ -5,6 +5,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { TurnExecutionResult } from "./app-server-client.js";
 import { OrchestratorError } from "./app-server-transport.js";
 import { isProcessAlive, loadConfig, loadState, resolveDataDir, saveState, syncDirectory, type OrchestratorState, type RoleSlot } from "./config.js";
+import type { ServiceTier } from "./model-router.js";
+import type { checkStage } from "./workflow.js";
 import type { ContractRef, JobPurpose } from "./convergence.js";
 
 type StoredFailure = Omit<ReturnType<OrchestratorError["describe"]>, "job_id"> & { job_id?: string };
@@ -37,6 +39,9 @@ export interface StoredJob {
   turnId?: string;
   contractRef?: ContractRef;
   reviewFingerprint?: string;
+  bindingRole?: string;
+  serviceTier?: ServiceTier;
+  workflow?: ReturnType<typeof checkStage>;
   purpose?: JobPurpose;
   acceptedFindingIds?: string[];
   result?: TurnExecutionResult;

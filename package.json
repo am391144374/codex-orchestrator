@@ -12,7 +12,12 @@
   "scripts": {
     "generate-protocol": "node -e \"import('node:fs').then(fs => fs.rmSync('src/protocol', { recursive: true, force: true }))\" && codex app-server generate-ts --out src/protocol --experimental",
     "build": "tsc",
-    "test:unit": "node scripts/test-e2e.mjs unit",
+    "monitor": "node dist/monitor-cli.js",
+    "desktop": "cargo run --locked --release --manifest-path desktop/Cargo.toml",
+    "desktop:mac": "sh desktop/package-macos.sh",
+    "desktop:win": "pnpm build && node desktop/package-windows.mjs",
+    "test:desktop:win": "node scripts/test-windows-package.mjs",
+    "test:unit": "node scripts/test-e2e.mjs unit && node scripts/test-monitor.mjs && node scripts/test-workflows.mjs",
     "test:reliability": "node scripts/test-reliability.mjs",
     "test:live": "node scripts/test-e2e.mjs live",
     "test": "npm run test:unit && npm run test:reliability"

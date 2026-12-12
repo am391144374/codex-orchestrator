@@ -24,9 +24,11 @@
 flowchart LR
     U[用户] --> AGY[Antigravity 主会话<br/>规划 / 决策 / 验收]
     AGY -->|Hooks 注入与写保护| H[hook-guard.js]
-    AGY -->|MCP Tool Calls| MCP[MCP Server<br/>可选 Broker 模式]
-    MCP <-->|JSON-RPC stdio| APP[Codex App Server]
-    MCP <-->|原子快照 + 文件锁| STORE[(~/.codex-orchestrator-data<br/>config.json / state.json)]
+    AGY -->|MCP Tool Calls| MCP[MCP Server]
+    MCP <-->|本地 IPC| B[共享 Broker]
+    B <-->|JSON-RPC stdio| APP[Codex App Server]
+    B <-->|原子快照 + 文件锁| STORE[(config.json / state.json)]
+    B <-->|SSE 进度与配置接口| UI[桌面客户端 / 浏览器]
     APP --> DEV[dev 线程<br/>代码实现与修复]
     APP --> REV[review 线程<br/>只读独立审查]
     APP --> RES[research 线程<br/>只读调研分析]
@@ -62,7 +64,8 @@ pnpm build
         "${PLUGIN_ROOT}/dist/mcp-server.js"
       ],
       "env": {
-        "CODEX_BIN": "codex"
+        "CODEX_BIN": "codex",
+        "CODEX_ORCHESTRATOR_USE_BROKER": "1"
       }
     }
   }
@@ -72,6 +75,59 @@ pnpm build
 ### 3. 启用与使用
 
 在 Antigravity 中加载插件后，可直接通过对话委派任务，或使用 `codex_session(action="enable")` / `codex_config` 管理启用状态与默认模型。建议先运行 `codex_models` 查看当前 Codex 环境可用模型，再用 `codex_config(action="set_role", ...)` 配置各角色模型。
+
+### 4. 打开 Codex Monitor
+
+在仓库根目录完成构建后，按需选择一个入口。
+
+| 命令 | 用途 |
+| --- | --- |
+| `pnpm monitor` | 在默认浏览器中打开本机监控面板。 |
+| `pnpm desktop` | 使用 Rust、Tao 和 Wry 启动独立窗口。需要 Rust 工具链及系统 WebView。 |
+| `pnpm desktop:mac` | 在 macOS 上生成 `desktop/target/release/Codex Monitor.app`。采用本地签名，运行时仍需本机 Node.js 22+ 和 Codex。 |
+| `pnpm desktop:win` | 构建 Windows x64 便携包，输出到 `desktop/target/<目标平台>/release/Codex-Monitor-windows-x64.zip`。 |
+
+插件模板已启用共享 Broker。旧安装需要先升级代码，在 MCP 的 `env` 中设置 `CODEX_ORCHESTRATOR_USE_BROKER=1` 并重新加载插件。客户端和 MCP 应使用同一用户、数据目录与 Codex 配置。启动器优先使用 `CODEX_ORCHESTRATOR_DATA_DIR` 或 `PLUGIN_DATA`，否则优先选择已存在的 `~/.gemini/antigravity-cli/plugin_data/codex-orchestrator`，最后回退到 `~/.codex-orchestrator-data`。如指定 Broker Socket，两端也需要保持一致。可用 `codex_session(action="status")` 返回的 `statePath` 核对数据目录。
+
+- 第一个调用方启动 Broker，后续窗口共用。仅首次打开面板时监听 `127.0.0.1` 的随机端口，通过本地 IPC 取得访问凭据。请从启动器打开，避免分享启动链接。关闭窗口不会中断任务。升级前等待任务结束并正常停止旧 Broker。
+- 任务监控通过 SSE 接收当前 Broker 的事件。仅展示命令类别、文件名、计划步骤状态和用量等摘要，隐藏原始参数、提示词和消息正文。每个任务最多显示 60 条最近动态，重启后只从快照恢复历史结果摘要。独立 MCP 的在途任务不会被接管。
+- 模型与路由页可读取 Codex 模型目录，按角色保存模型与强度，或设置简单、常规、复杂三级覆盖。仅显式传入 `risk_tier` 或受管任务有分级时命中规则。已有线程保留绑定模型，普通轮次可以覆盖强度。配置保存到共享的 `config.json`，页面无法执行命令、审批或修改沙箱权限。
+
+### 选择模型速度
+
+进入「模型与路由」或「开发流程」时，面板会读取一次本机模型目录。可用「读取模型」刷新。速度独立于推理强度，优先级为流程阶段、已启用的难度路由、角色默认值、Codex 线程设置。
+
+| 速度 | 效果 |
+| --- | --- |
+| 继承 | 跟随上一级。所有层都继承时沿用 Codex 线程设置。 |
+| 标准 | 强制标准速度，即使上一级已启用 Fast。 |
+| Fast | 请求 `priority`。 |
+| UltraFast | 请求 `ultrafast`，仅部分模型可用。 |
+
+调研、开发和修复通过 `turn/start.serviceTierForTurn` 指定本轮速度。原生审查使用独立的模型和速度线程。监控显示请求档位，实际处理速度和额度消耗以服务商为准。模型未声明支持请求的加速档位时，派发会返回 `UNSUPPORTED_SERVICE_TIER`。请选择该模型支持的档位或切换为标准。
+
+MCP 可通过 `codex_models` 查看 `serviceTiers`。角色配置示例为 `codex_config(action="set_role", role="dev", service_tier="priority")`。用 `default` 关闭加速，`inherit` 清除角色覆盖。难度配置使用 `routing_tiers.normal.serviceTier`，流程模式使用 `serviceTiers` 对象，键为 `research`、`implement`、`review`、`fix`。难度和流程省略速度字段即可继承。
+
+### Windows x64 使用方式
+
+完整解压 ZIP，保留同目录的资源和 DLL，双击 `Codex Monitor.exe`。需要 Windows 10/11 x64、[WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)、PATH 中的 Node.js 22+ 和已登录的 Codex CLI。支持 PATH 中的 `codex.exe` 和 npm 全局安装的 `@openai/codex`。自定义路径可将 `CODEX_BIN` 指向原生 exe。应用和 AGY 通过同一数据目录确定 Windows 命名管道。WebView2 缓存位于 `%LOCALAPPDATA%\Codex Monitor\WebView2`。
+
+在 Windows 上从源码打包需要 Rust MSVC x64、Visual Studio C++ 构建工具、Windows SDK 和系统 tar。安装项目依赖后运行 `pnpm desktop:win`。macOS 交叉打包需要 Rust 的 `x86_64-pc-windows-gnu` 目标、cargo-zigbuild、Zig、LLVM 工具和 bsdtar。GNU 包附带 WebView2Loader.dll，MSVC 静态链接加载器。打包后运行 `pnpm test:desktop:win` 可核对 PE 架构，并在隔离目录使用包内 Node 脚本验证面板、模拟派发和结果读取。
+
+### 5. 配置开发流程
+
+在「开发流程」中选择固定模式或按难度自动选择。可新增、复制、重命名、删除自定义模式，修改难度映射后点击「保存流程」。默认关闭，保留原委派方式。开启后，开发任务必须通过 `codex_session(action="set_contract")` 登记。AGY 按返回的流程派发各阶段，Broker 负责校验阶段、模型绑定和轮数。面板显示任务采用的模式、当前阶段和已用次数。
+
+| 默认映射 | 模式 | 先调研 | 审查上限 | 修复上限 |
+| --- | --- | --- | --- | --- |
+| 简单 | 快速交付 | 否 | 0 | 0 |
+| 常规 | 标准开发 | 否 | 2 | 1 |
+| 复杂 | 先调研再开发 | 是 | 3 | 2 |
+
+- 自动选择优先使用 `risk_tier`。未指定时，本地根据目标、预期范围和验收项估算。权限、迁移、并发等高风险关键词或范围、验收项任一达到 5 项时按复杂处理。单个 md、txt、rst 文档且验收项不超过 2 项的低风险修改可判为简单，其余默认常规。无需额外模型请求。
+- 可为调研、开发、审查、修复分别指定模型，留空时沿用分级路由和角色默认值。流程按角色与模型复用独立线程。切换模型时 AGY 需要提供必要上下文。
+- 关闭审查对应 `maxReviews=0`，验收证据仍须有效。开启后初审和复审均计数，修复前需要留出一次复审。每次派发修复算一轮，重复请求和派发前被拒的作业不重复计数。达到上限仍有未解决项时停下处理。阻断项裁决仍需用户确认。
+- `codex_config(action="get")` 返回 `config.workflows`。使用 `set_workflows` 一次保存 `selection`（off、auto 或模式 ID）、`byTier` 和 `profiles`。登记时可指定 `workflow_id` 覆盖选择。每个合同版本固定所选模板和难度，`codex_session(action="status")` 的 `managed.workflow` 返回该版本的配置、已用轮数及下一步建议。
 
 ## 内置角色与默认分工
 
@@ -137,7 +193,7 @@ pnpm build
 | `CODEX_APP_SERVER_ARGS` | JSON 数组格式，自定义传递给 App Server 的启动参数。 |
 | `CODEX_ORCHESTRATOR_DATA_DIR` | 自定义状态与配置存储目录。 |
 | `CODEX_ORCHESTRATOR_EVENT_DIR` | 指定长文本输出文件目录，保留原环境变量名。 |
-| `CODEX_ORCHESTRATOR_USE_BROKER` | 设为 `1` 时启用本地 Broker 复用模式。 |
+| `CODEX_ORCHESTRATOR_USE_BROKER` | 设为 `1` 时按需启动并复用本地 Broker。删除该设置和 Socket 覆盖可恢复独立 MCP 模式。 |
 | `CODEX_ORCHESTRATOR_BROKER_SOCKET` | 显式指定 Broker 通信 Socket / 命名管道路径。 |
 | `CODEX_ORCHESTRATOR_RPC_TIMEOUT_MS` | 自定义单次 App Server RPC 超时时间（毫秒）。 |
 

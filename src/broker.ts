@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, linkSync, lstatSync, realpathSync, unlinkSync, type BigIntStats } from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -11,12 +11,13 @@ import { OrchestratorError } from "./app-server-transport.js";
 import { isRecord, resolveDataDir } from "./config.js";
 import { pruneOldOutputs } from "./job-events.js";
 import { handleToolCall } from "./mcp-server.js";
+import { createMonitor } from "./monitor.js";
 
 export function resolveBrokerSocketPath(): string {
   const explicit = process.env.CODEX_ORCHESTRATOR_BROKER_SOCKET?.trim();
   if (explicit) return explicit;
   if (process.platform === "win32") {
-    const dataTag = resolveDataDir(true).replace(/[^a-zA-Z0-9_-]/g, "_").slice(-48);
+    const dataTag = createHash("sha256").update(realpathSync.native(resolveDataDir(true)).toLowerCase()).digest("hex").slice(0, 32);
     return `\\\\.\\pipe\\codex-orchestrator-broker-${dataTag}`;
   }
   return path.join(resolveDataDir(true), "broker.sock");
@@ -25,7 +26,8 @@ export function resolveBrokerSocketPath(): string {
 export function attachBrokerStream(
   stream: Duplex,
   client: CodexAppServerClient,
-  onShutdown?: () => void
+  onShutdown?: () => void,
+  openMonitor?: () => Promise<string>,
 ): () => void {
   const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
   const send = (payload: unknown) => {
@@ -52,6 +54,14 @@ export function attachBrokerStream(
 
     if (method === "ping") {
       send({ jsonrpc: "2.0", id, result: { ok: true, pid: process.pid } });
+      return;
+    }
+
+    if (method === "monitor/open" && openMonitor) {
+      void openMonitor().then(
+        (url) => send({ jsonrpc: "2.0", id, result: { url } }),
+        () => send({ jsonrpc: "2.0", id, error: { code: -32000, message: "Monitor unavailable" } }),
+      );
       return;
     }
 
@@ -84,6 +94,7 @@ export function attachBrokerStream(
   const cleanup = () => {
     rl.close();
   };
+  rl.on("error", cleanup);
   stream.on("close", cleanup);
   stream.on("error", cleanup);
   return cleanup;
@@ -140,6 +151,7 @@ export async function startBrokerServer(socketPath = resolveBrokerSocketPath()):
   }
 
   const client = new CodexAppServerClient();
+  const monitor = createMonitor(client);
   let closing: Promise<void> | undefined;
   let socketIdentity: BigIntStats | undefined;
   // Node removes the listen path on close. Publish a separate link so Node cannot remove a successor's endpoint.
@@ -147,6 +159,7 @@ export async function startBrokerServer(socketPath = resolveBrokerSocketPath()):
   const sockets = new Set<net.Socket>();
 
   const close = () => closing ??= (async () => {
+    monitor.close();
     for (const sock of sockets) sock.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await client.shutdown().catch(() => {});
@@ -161,9 +174,7 @@ export async function startBrokerServer(socketPath = resolveBrokerSocketPath()):
 
   const server = net.createServer((socket) => {
     sockets.add(socket);
-    attachBrokerStream(socket, client, () => {
-      void close();
-    });
+    attachBrokerStream(socket, client, () => { void close(); }, monitor.open);
     socket.on("close", () => sockets.delete(socket));
     socket.on("error", () => sockets.delete(socket));
   });
@@ -205,6 +216,7 @@ if (isDirectRun()) {
       };
       process.on("SIGINT", stop);
       process.on("SIGTERM", stop);
+      process.send?.("ready");
       process.stderr.write(`[codex-orchestrator-broker] listening on ${handle.socketPath}\n`);
     })
     .catch((error) => {

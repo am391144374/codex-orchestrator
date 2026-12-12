@@ -102,7 +102,7 @@ function threadValue(id, overrides = {}) {
     thread: { id, cwd: root, model, reasoningEffort, status, turns: [], ephemeral: false },
     cwd: root, model, reasoningEffort, approvalPolicy,
     sandbox: { type: sandboxType[sandbox], ...(sandbox === "workspace-write" && { writableRoots: [root] }) },
-    activePermissionProfile: null, modelProvider: "openai", serviceTier: null, runtimeWorkspaceRoots: [],
+    activePermissionProfile: null, modelProvider: "openai", serviceTier: overrides.serviceTier ?? slot.serviceTier ?? null, runtimeWorkspaceRoots: [],
   };
 }
 
@@ -213,6 +213,7 @@ function dispatch(message, mode) {
     case "model/list": {
       const data = ["gpt-6.2-sol", "gpt-6.2-astra"].map((model, index) => ({
         id: model, model, displayName: model, hidden: false, isDefault: index === 0,
+        serviceTiers: (index ? ["priority"] : ["priority", "ultrafast"]).map(id => ({ id, name:id, description:id })),
         defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "high", description: "High" }],
         upgrade: null, upgradeInfo: null,
       }));

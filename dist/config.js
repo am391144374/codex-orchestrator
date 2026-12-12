@@ -5,14 +5,15 @@ import path from "node:path";
 import { OrchestratorError } from "./app-server-transport.js";
 import { validContractRef, validJobPurpose, validManagedMap } from "./convergence.js";
 import { isPathWithinRoot } from "./filesystem-path.js";
-import { DEFAULT_EXPERIMENTAL_CONFIG } from "./model-router.js";
+import { DEFAULT_EXPERIMENTAL_CONFIG, isServiceTier } from "./model-router.js";
+import { validWorkflows } from "./workflow.js";
 export const MAX_TURN_SLICE_TIMEOUT_SEC = 90;
 export function clampTurnTimeoutSec(requested, fallback) {
     const raw = typeof requested === "number" && Number.isFinite(requested) ? requested : fallback;
     return Math.min(MAX_TURN_SLICE_TIMEOUT_SEC, Math.max(1, Math.floor(raw)));
 }
 export const DEFAULT_CONFIG = {
-    codexBin: "/usr/local/bin/codex",
+    codexBin: process.platform === "win32" ? "codex.exe" : "/usr/local/bin/codex",
     defaultEnabled: true,
     enabledWorkspaces: [],
     defaultTurnTimeoutSec: 60,
@@ -160,7 +161,7 @@ export function isApprovalPolicy(value) {
 }
 function validRole(value) {
     return isRecord(value) && nonempty(value.model) && isSandboxMode(value.sandbox) &&
-        isApprovalPolicy(value.approvalPolicy) &&
+        isApprovalPolicy(value.approvalPolicy) && (value.serviceTier === undefined || isServiceTier(value.serviceTier)) &&
         (value.reasoningEffort === undefined || value.reasoningEffort === null ||
             value.reasoningEffort === "" || nonempty(value.reasoningEffort));
 }
@@ -234,6 +235,8 @@ export function loadConfig() {
     if (raw.roles !== undefined && (!isRecord(raw.roles) || !Object.values(raw.roles).every(validRole))) {
         invalidFile(filePath, "roles");
     }
+    if (raw.workflows !== undefined && !validWorkflows(raw.workflows))
+        invalidFile(filePath, "workflows");
     if (raw.experimental !== undefined) {
         if (!isRecord(raw.experimental))
             invalidFile(filePath, "experimental");
@@ -251,6 +254,8 @@ export function loadConfig() {
                 }
                 if (entry.model !== undefined && !nonempty(entry.model))
                     invalidFile(filePath, "experimental.routingTiers." + tier + ".model");
+                if (entry.serviceTier !== undefined && !isServiceTier(entry.serviceTier))
+                    invalidFile(filePath, "experimental.routingTiers." + tier + ".serviceTier");
                 if (entry.reasoningEffort !== undefined && entry.reasoningEffort !== null && !nonempty(entry.reasoningEffort)) {
                     invalidFile(filePath, "experimental.routingTiers." + tier + ".reasoningEffort");
                 }
@@ -405,6 +410,10 @@ function validJob(id, value) {
         return false;
     if (value.contractRef !== undefined && !validContractRef(value.contractRef))
         return false;
+    if (value.serviceTier !== undefined && !isServiceTier(value.serviceTier))
+        return false;
+    if (value.bindingRole !== undefined && !nonempty(value.bindingRole))
+        return false;
     if (value.reviewFingerprint !== undefined && (typeof value.reviewFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(value.reviewFingerprint)))
         return false;
     if (value.purpose !== undefined && !validJobPurpose(value.purpose))
@@ -517,7 +526,7 @@ export function answerableInteractions(state, conversationId) {
     const conversation = ownValue(state.conversations, conversationId);
     return (conversation?.pendingInteractions ?? []).filter((item) => {
         const job = item.jobId ? ownValue(state.jobs?.entries, item.jobId) : undefined;
-        const slot = ownValue(conversation?.roles, item.role);
+        const slot = ownValue(conversation?.roles, job?.bindingRole ?? item.role);
         return !!job && job.phase === "running" && job.conversationId === conversationId && job.role === item.role &&
             job.threadId === item.threadId && job.turnId === item.turnId && slot?.threadId === item.threadId &&
             job.generation === item.generation && job.owner.instanceId === item.ownerInstanceId &&
