@@ -7,7 +7,7 @@ import { conversationHost, isRecord, loadConfig, type Host, type TokenUsageSnaps
 import { jobs, type StoredJob } from "./job-store.js";
 import { handleToolCall } from "./mcp-server.js";
 
-import { DEFAULT_WORKFLOWS } from "./workflow.js";
+import { DEFAULT_STARTUP, DEFAULT_WORKFLOWS } from "./workflow.js";
 
 const phases: Record<string, string> = {
   preparing: "准备线程", running: "执行中", cancelling: "正在中断", awaiting_interaction: "等待交互",
@@ -77,7 +77,7 @@ function updateCard(row: Card, event: JobActivity) {
 function settings() {
   const { roles, experimental, workflows } = loadConfig();
   return {
-    workflows: workflows ?? DEFAULT_WORKFLOWS,
+    workflows: { ...(workflows ?? DEFAULT_WORKFLOWS), startup: workflows?.startup ?? DEFAULT_STARTUP },
     roles: Object.fromEntries(Object.entries(roles).map(([role, r]) => [role, { model: r.model, reasoningEffort: r.reasoningEffort, serviceTier: r.serviceTier }])),
     adaptive: experimental?.adaptiveModelRouting ?? false, tiers: experimental?.routingTiers ?? {},
   };

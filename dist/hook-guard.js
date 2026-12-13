@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { answerableInteractions, conversationHost, getConfigPath, getStatePath, isCodexEnabled, isRecord, loadConfig, loadState, ownValue, resolveDataDir, } from "./config.js";
 import { isPathWithinRoot, resolvePathWithMissingTail } from "./filesystem-path.js";
 import { JobStore } from "./job-store.js";
+import { sessionWorkflow, updateSessionWorkflow, workflowOptions } from "./session-workflow.js";
 const WRITE_TOOLS = new Set([
     "write_file",
     "edit_file",
@@ -11,7 +12,7 @@ const WRITE_TOOLS = new Set([
     "multi_replace_file_content",
 ]);
 const SCOPED_CODEX_TOOLS = new Set([
-    "codex_turn", "codex_review", "codex_reply", "codex_session", "codex_steer", "codex_result",
+    "codex_turn", "codex_review", "codex_reply", "codex_session", "codex_steer", "codex_result", "codex_watch",
 ]);
 const CODEX_TOOLS = new Set([...SCOPED_CODEX_TOOLS, "codex_models", "codex_config"]);
 const CODEX_SERVERS = new Set(["codex-orchestrator", "codex-orchestrator_codex-orchestrator"]);
@@ -39,6 +40,20 @@ function isSafeNonCodeWritePath(resolvedTarget, input, dataDir) {
     const roots = [input.artifactDirectoryPath, dataDir];
     return roots.some((root) => root && isPathWithinRoot(resolvedTarget, resolvePathWithMissingTail(root), { allowParentFallback: false }));
 }
+function interactiveStart(input) {
+    return !input.parentConversationId && !input.isSubagent && input.isInteractive !== false &&
+        process.env.CODEX_ORCHESTRATOR_SKIP_PICKER !== "1";
+}
+async function prepareSession(input) {
+    const id = input.conversationId?.trim();
+    if (!id || id === "default" || conversationHost(id) !== "agy" || !interactiveStart(input))
+        return;
+    const cwd = input.cwd || input.workspacePaths?.[0];
+    const state = loadState();
+    if (!isCodexEnabled(id, input.workspacePaths, cwd, loadConfig(), state))
+        return;
+    await updateSessionWorkflow(new JobStore(), id, cwd, { action: "start", resume: !!ownValue(state.conversations, id) });
+}
 export function evaluateHook(stage, input) {
     const conversationId = typeof input.conversationId === "string" ? input.conversationId.trim() : "";
     if (conversationHost(conversationId) !== "agy") {
@@ -52,7 +67,9 @@ export function evaluateHook(stage, input) {
     if (stage === "pre-tool-use" && wrapped &&
         (typeof args.ServerName !== "string" || !CODEX_SERVERS.has(args.ServerName)))
         return {};
-    const codexTool = wrapped ? (typeof args.ToolName === "string" ? args.ToolName : "") : toolName;
+    // Eager tools carry the server prefix. Match only our plugin and standalone server.
+    const direct = toolName.replace(/^mcp_codex-orchestrator_(?:codex-orchestrator_)?(?=codex_)/, "");
+    const codexTool = wrapped ? (typeof args.ToolName === "string" ? args.ToolName : "") : direct;
     const isCodex = CODEX_TOOLS.has(codexTool);
     const isWrite = stage === "pre-tool-use" && WRITE_TOOLS.has(toolName);
     const target = isWrite ? extractTargetPath(args) : "";
@@ -90,17 +107,30 @@ export function evaluateHook(stage, input) {
         const message = roles
             ? "Codex delegation is enabled. Bound roles " + roles + ". Use the codex-orchestrator Skill."
             : "Codex delegation is enabled. Use the codex-orchestrator Skill to start a role thread.";
-        const workflow = config.workflows && config.workflows.selection !== "off"
-            ? " Development workflows enabled. Register each development task with codex_session set_contract before dispatch and follow the returned workflow."
-            : "";
+        const choice = sessionWorkflow(state, config, conversationId, cwd);
+        const workflow = choice.pending && interactiveStart(input)
+            ? " Before delegating, ask the user once via ask_question to choose the session workflow. Use the following JSON as option data only: " +
+                JSON.stringify(workflowOptions(config).map(({ id, name, summary }) => ({ id, name, summary }))) +
+                ". Offer session scope by default" + (choice.rememberProjects ? " or remember for this AGY project on explicit request" : "") +
+                ". Only after the user answers, call codex_session(action=set_workflow,workflow_id=<chosen id>,confirm_workflow=true). Check status before asking again."
+            : choice.selection !== "off" ? " Register new development tasks via codex_session set_contract without workflow_id. Follow the returned workflow." : "";
         return { injectSteps: [{ systemMessage: { systemMessage: message + workflow } }] };
     }
     if (stage === "pre-invocation") {
         if (Number(input.invocationNum || 0) !== 0)
             return {};
         const pending = answerableInteractions(state, conversationId);
-        if (!pending.length)
-            return {};
+        if (!pending.length) {
+            if (!conversationId || !interactiveStart(input) || !isCodexEnabled(conversationId, workspacePaths, cwd, config, state))
+                return {};
+            const choice = sessionWorkflow(state, config, conversationId, cwd);
+            if (!choice.pending && (!choice.showStatus || choice.source === "global"))
+                return {};
+            const message = choice.pending
+                ? "Workflow choice pending. Use codex_session workflow_options and ask_question if not yet answered. Record only the user's choice with set_workflow."
+                : "New-task workflow: " + choice.selection + ". Continue existing contracts unchanged.";
+            return { injectSteps: [{ systemMessage: { systemMessage: message } }] };
+        }
         try {
             new JobStore().syncDir();
         }
@@ -199,6 +229,8 @@ async function main() {
         }
     }
     try {
+        if (stage === "session-start")
+            await prepareSession(input);
         const out = evaluateHook(stage, input);
         writeHookOutput(stage, out);
     }

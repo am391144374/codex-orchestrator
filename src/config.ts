@@ -90,6 +90,8 @@ export interface PendingInteractionSummary {
 
 export interface ConversationState {
   conversationId: string;
+  // null means an interactive host has requested a decision and is still waiting.
+  workflowChoice?: string | null;
   enabled?: boolean;
   cwd?: string;
   roles: Record<string, RoleSlot>;
@@ -99,6 +101,7 @@ export interface ConversationState {
 
 export interface OrchestratorState {
   conversations: Record<string, ConversationState>;
+  workflowProjects?: { cwd: string; host: Host; selection: string }[];
   jobs?: JobSnapshot;
   managed?: Record<string, ConversationManagedState>;
 }
@@ -488,9 +491,14 @@ function validBindingOutcomes(value: unknown, requests: Set<string>): boolean {
   return true;
 }
 
+function validChoice(value: unknown): boolean {
+  return typeof value === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(value);
+}
+
 function validConversation(id: string, value: unknown): boolean {
   return isRecord(value) && value.conversationId === id && typeof value.updatedAt === "string" &&
     (value.enabled === undefined || typeof value.enabled === "boolean") &&
+    (value.workflowChoice == null || validChoice(value.workflowChoice)) &&
     (value.cwd === undefined || nonempty(value.cwd)) &&
     isRecord(value.roles) && Object.entries(value.roles).every(([role, slot]) => validSlot(role, slot)) &&
     Array.isArray(value.pendingInteractions) && value.pendingInteractions.every(validInteraction);
@@ -564,6 +572,10 @@ export function loadState(): OrchestratorState {
     if (section.bindingOutcomes !== undefined && !validBindingOutcomes(section.bindingOutcomes, bindingRequests)) {
       invalidFile(filePath, "binding outcomes");
     }
+  }
+  if (raw.workflowProjects !== undefined && (!Array.isArray(raw.workflowProjects) ||
+      !raw.workflowProjects.every(p => isRecord(p) && absoluteWorkspace(p.cwd) && oneOf(p.host, ["pi", "agy"]) && validChoice(p.selection)))) {
+    invalidFile(filePath, "workflowProjects");
   }
   if (raw.managed !== undefined && !validManagedMap(raw.managed)) {
     invalidFile(filePath, "managed");

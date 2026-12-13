@@ -358,7 +358,31 @@ function flowOptions() {
 function markChanges() {
   $('dirty').hidden = JSON.stringify(draft) === originalFlows;
 }
+function drawStartup() {
+  const prefs = draft.startup;
+  const summary = [];
+  for (const host of ['pi','agy']) {
+    const pref = prefs[host];
+    const ask = $('ask-' + host), select = $('default-' + host);
+    ask.checked = pref.ask;
+    select.replaceChildren(option('跟随全局',''),option('关闭流程','off'),option('按难度自动选择','auto'),...flowOptions());
+    select.value = pref.selection ?? '';
+    summary.push((host === 'pi' ? 'Pi' : 'AGY') + ' · ' + (pref.ask ? '新会话询问' : select.selectedOptions[0]?.textContent));
+    ask.onchange = () => { pref.ask = ask.checked; drawStartup(); markChanges(); };
+    select.onchange = () => {
+      if (select.value) pref.selection = select.value;
+      else delete pref.selection;
+      drawStartup(); markChanges();
+    };
+  }
+  $('startupSummary').textContent = summary.join('　/　');
+  for (const key of ['restore','rememberProjects','showStatus']) {
+    $(key).checked = prefs[key];
+    $(key).onchange = () => { prefs[key] = $(key).checked; markChanges(); };
+  }
+}
 function drawSelection() {
+  drawStartup();
   $('selection').replaceChildren(option('关闭流程','off'),option('按难度自动选择','auto'),...draft.profiles.map(p=>option('固定 · ' + p.name,p.id)));
   $('selection').value = draft.selection;
   $('mapping').hidden = draft.selection !== 'auto';
@@ -476,7 +500,7 @@ $("newFlow").onclick = $("copyFlow").onclick = event => {
   $("flowName").select();
 };
 $("deleteFlow").onclick = () => {
-  if (draft.selection === profile.id || Object.values(draft.byTier).includes(profile.id)) return toast("该模式仍被引用，请先调整固定选择或难度映射");
+  if ([draft.selection,draft.startup.pi.selection,draft.startup.agy.selection,...Object.values(draft.byTier)].includes(profile.id)) return toast("该模式仍被引用，请先调整默认流程或难度映射");
   draft.profiles = draft.profiles.filter(p => p !== profile);
   editProfile(draft.profiles[0]);
 };

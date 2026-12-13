@@ -195,7 +195,7 @@ function startTurn({ id, method, params }, mode) {
     } else if (turn.text.includes("TRIGGER_FAILED_TURN")) {
       send(...complete(turn, { text: "failed fixture", status: "failed" }));
     } else if (turn.text.includes("TRIGGER_SLOW_TURN")) {
-      setTimeout(() => send(...complete(turn, { text: "SLOW_TURN_DONE", usage: [1500, 1200, 60] })), 1500);
+      setTimeout(() => send(...complete(turn, { text: "SLOW_TURN_DONE", usage: [1500, 1200, 60] })), options.slowTurnMs ?? 1500);
     } else {
       send(...complete(turn, { items: options.commandEvidence ? [{
         type: "commandExecution", id: turn.turnId + "-cmd", command: options.commandEvidence, exitCode: 0, status: "completed",

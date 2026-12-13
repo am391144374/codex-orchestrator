@@ -86,6 +86,15 @@ export async function ensureBroker(socketPath) {
     }
     return brokerRequest(socketPath, "ping", {}, 2000);
 }
+// Old Brokers can still finish existing work, but cannot enforce a new session's choice.
+export function checkWorkflowBroker(info, name, args) {
+    if (isRecord(info) && info.sessionWorkflows === true)
+        return;
+    if (name === "codex_turn" || name === "codex_review" || (name === "codex_session" &&
+        ["prepare_workflow", "workflow_options", "set_workflow", "set_contract"].includes(String(args.action)))) {
+        throw new OrchestratorError("BROKER_UPGRADE_REQUIRED", "当前 Broker 不支持会话流程。请在任务结束后停止旧版 Broker，升级各宿主后重新启动。");
+    }
+}
 export async function callToolViaBroker(socketPath, name, args, host = "agy") {
     const result = await brokerRequest(socketPath, "tools/call", { name, arguments: args, host });
     if (!isRecord(result) || typeof result.isError !== "boolean") {

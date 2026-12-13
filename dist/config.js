@@ -402,9 +402,13 @@ function validBindingOutcomes(value, requests) {
     }
     return true;
 }
+function validChoice(value) {
+    return typeof value === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(value);
+}
 function validConversation(id, value) {
     return isRecord(value) && value.conversationId === id && typeof value.updatedAt === "string" &&
         (value.enabled === undefined || typeof value.enabled === "boolean") &&
+        (value.workflowChoice == null || validChoice(value.workflowChoice)) &&
         (value.cwd === undefined || nonempty(value.cwd)) &&
         isRecord(value.roles) && Object.entries(value.roles).every(([role, slot]) => validSlot(role, slot)) &&
         Array.isArray(value.pendingInteractions) && value.pendingInteractions.every(validInteraction);
@@ -494,6 +498,10 @@ export function loadState() {
         if (section.bindingOutcomes !== undefined && !validBindingOutcomes(section.bindingOutcomes, bindingRequests)) {
             invalidFile(filePath, "binding outcomes");
         }
+    }
+    if (raw.workflowProjects !== undefined && (!Array.isArray(raw.workflowProjects) ||
+        !raw.workflowProjects.every(p => isRecord(p) && absoluteWorkspace(p.cwd) && oneOf(p.host, ["pi", "agy"]) && validChoice(p.selection)))) {
+        invalidFile(filePath, "workflowProjects");
     }
     if (raw.managed !== undefined && !validManagedMap(raw.managed)) {
         invalidFile(filePath, "managed");

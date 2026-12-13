@@ -10,6 +10,7 @@ import {
   type RoleSlot, type SandboxMode, type TokenUsageSnapshot,
 } from "./config.js";
 import { checkStage } from "./workflow.js";
+import { requireWorkflow } from "./session-workflow.js";
 import { assertManagedSubmission, contractKey, observeBudgetAndScope, validateDevReport, type BudgetObservation, type ContractRef, type JobPurpose, type ReportValidation } from "./convergence.js";
 import { buildDynamicToolsForRole, normalizeDynamicToolResponse } from "./dynamic-handoff.js";
 import { resolvePathWithMissingTail, samePath } from "./filesystem-path.js";
@@ -1140,7 +1141,7 @@ export class CodexAppServerClient {
       const conv = getOrCreateConversation(state, input.conversationId);
       const managed = ownValue(state.managed, input.conversationId);
       const ref = input.contractRef;
-      if (!ref && config.workflows && config.workflows.selection !== "off" && kind === "turn" &&
+      if (!ref && requireWorkflow(state,config,input.conversationId,input.cwd).selection !== "off" && kind === "turn" &&
           (input.role === "dev" || role.sandbox !== "read-only" || input.purpose === "implement" || input.purpose === "fix")) {
         throw new OrchestratorError("CONTRACT_REQUIRED", "Development workflows are enabled. Register the task with codex_session set_contract before dispatch");
       }

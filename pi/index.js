@@ -1,11 +1,12 @@
 import { samePath } from '../dist/filesystem-path.js';
 import { TOOLS } from '../dist/mcp-server.js';
 import { resolveBrokerSocketPath } from '../dist/broker.js';
-import { callToolViaBroker, ensureBroker } from '../dist/broker-client.js';
+import { callToolViaBroker, checkWorkflowBroker, ensureBroker } from '../dist/broker-client.js';
 import { loadState, piConversationId, resolveDataDir } from '../dist/config.js';
 import { jobs, reserved } from '../dist/job-store.js';
 import { waitForJob } from '../dist/wait-job.js';
 import { askUser } from './interaction.js';
+import { interactiveMain, pickWorkflow } from './workflow.js';
 
 const receipt = 'codex-orchestrator-result';
 const submissions = new Set(['codex_turn', 'codex_review']);
@@ -52,6 +53,7 @@ function createSession(pi, ctx) {
     }
     signal.throwIfAborted();
     toolSignal?.throwIfAborted();
+    checkWorkflowBroker(info,name,args);
     const result = await callToolViaBroker(socket,name,{...args,conversation_id:id},'pi');
     if (result.isError) throw new Error(JSON.stringify(result.body));
     return result.body;
@@ -129,10 +131,38 @@ function createSession(pi, ctx) {
     }
   }
 
+  let choice;
+  async function selectFlow(manual, resume = false) {
+    try {
+      const info = await call('codex_session',{action:manual ? 'workflow_options' : 'prepare_workflow', cwd:ctx.cwd, resume});
+      if (!alive()) return;
+      choice = info;
+      if (manual || (info.pending && !info.active)) {
+        const picked = await pickWorkflow(ctx, info, signal);
+        if (!alive()) return;
+        if (picked) {
+          choice = await call('codex_session',{action:'set_workflow',cwd:ctx.cwd,confirm_workflow:true,...picked});
+          notify('新任务将使用「' + choice.name + '」');
+        } else if (info.pending) notify('已暂缓选择。派发前请运行 /codex-flow。','warning');
+      }
+      if (alive()) ctx.ui.setStatus('codex-flow',choice.showStatus ? 'Codex · ' + (choice.pending ? '待选择' : choice.name) : undefined);
+    } catch (error) {
+      notify('无法选择 Codex 流程，请检查 Broker 后运行 /codex-flow。' + error.message,'error');
+    }
+  }
+
+  function flowPrompt() {
+    if (!choice) return;
+    if (choice.pending) return 'Codex workflow selection is pending. Ask the user to run /codex-flow before new delegation.';
+    if (choice.selection === 'off') return;
+    return 'For delegated development, check codex_session status. Continue existing contracts unchanged. For new tasks use set_contract without workflow_id and follow managed.workflow.next. The current session selection is ' + choice.selection + '.';
+  }
+
   async function run(name, input, callId, toolSignal) {
     toolSignal?.throwIfAborted();
     const args = {...input};
     if (name === 'codex_config' && args.action !== 'get') throw new Error('请在监控面板中修改共享配置');
+    if (name === 'codex_session' && ['prepare_workflow','set_workflow'].includes(args.action)) throw new Error('请用户通过 /codex-flow 选择流程');
     if (name === 'codex_session' && args.action === 'wait') throw new Error('Pi 已自动监听任务，请勿轮询');
     if (submissions.has(name)) {
       args.async = true;
@@ -153,7 +183,10 @@ function createSession(pi, ctx) {
     }
     return toolResult(result);
   }
-  return { id, run, recover, close:() => controller.abort() };
+  return { id, run, recover, selectFlow, flowPrompt, close:() => {
+    controller.abort();
+    if (ctx.hasUI) ctx.ui.setStatus?.('codex-flow',undefined);
+  } };
 }
 
 export default function codexOrchestrator(pi) {
@@ -162,11 +195,23 @@ export default function codexOrchestrator(pi) {
     if (!session || session.id !== piConversationId(ctx.sessionManager.getSessionId())) throw new Error('Pi 会话已切换');
     return session;
   }
-  pi.on('session_start', (_event, ctx) => {
+  pi.on('session_start', async (event, ctx) => {
     session?.close();
-    session = createSession(pi,ctx);
-    session.recover();
+    const active = session = createSession(pi,ctx);
+    if (interactiveMain(ctx)) {
+      const resumed = event.reason === 'resume' || (event.reason === 'startup' && ctx.sessionManager.getBranch().length > 0);
+      await active.selectFlow(false,resumed);
+    }
+    if (active === session) active.recover();
   });
+  pi.on('before_agent_start', (event,ctx) => {
+    const prompt = current(ctx).flowPrompt();
+    if (prompt) return {systemPrompt:event.systemPrompt + '\n\n' + prompt};
+  });
+  pi.registerCommand('codex-flow',{description:'选择或切换当前会话后续任务的开发流程',handler:async (_args,ctx) => {
+    if (!ctx.hasUI) throw new Error('请在交互式 Pi 中选择流程');
+    await current(ctx).selectFlow(true);
+  }});
   pi.on('session_shutdown', () => { session?.close(); session = undefined; });
   pi.on('tool_call', (event,ctx) => {
     if (event.toolName.startsWith('mcp__codex_orchestrator__')) {
@@ -187,7 +232,11 @@ export default function codexOrchestrator(pi) {
     for (const key of ['conversation_id','async','timeout_sec','cwd']) delete schema.properties[key];
     schema.required = schema.required?.filter(key => key !== 'conversation_id') ?? [];
     schema.additionalProperties = false;
-    if (name === 'codex_session') schema.properties.action.enum = schema.properties.action.enum.filter(action => action !== 'wait');
+    if (name === 'codex_session') {
+      schema.properties.action.enum = schema.properties.action.enum.filter(action => !['wait','set_workflow'].includes(action));
+      delete schema.properties.workflow_scope;
+      delete schema.properties.confirm_workflow;
+    }
     if (name === 'codex_config') {
       schema.properties = {action:{type:'string',enum:['get']}};
     }

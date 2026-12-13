@@ -3,8 +3,9 @@ import { samePath } from "./filesystem-path.js";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { CodexAppServerClient } from "./app-server-client.js";
-import { OrchestratorError } from "./app-server-transport.js";
-import { callToolViaBroker, ensureBroker } from "./broker-client.js";
+import { OrchestratorError, validRpcId } from "./app-server-transport.js";
+import { AgyWakeup, agyTools } from "./agy-wakeup.js";
+import { brokerRequest, callToolViaBroker, checkWorkflowBroker, ensureBroker } from "./broker-client.js";
 import { resolveBrokerSocketPath } from "./broker.js";
 import {
   adjudicationKey,
@@ -19,7 +20,8 @@ import {
   validateDevReport,
   type ContractRecord,
 } from "./convergence.js";
-import { jobs } from "./job-store.js";
+import { jobs, reserved } from "./job-store.js";
+import { requireWorkflow, sessionWorkflow, updateSessionWorkflow, workflowOptions } from "./session-workflow.js";
 import { DEFAULT_WORKFLOWS, selectWorkflow, validWorkflows, workflowHistory, workflowProgress } from "./workflow.js";
 import { pruneOldOutputs } from "./job-events.js";
 import { DEFAULT_EXPERIMENTAL_CONFIG, isServiceTier, type RoutingTierOverride } from "./model-router.js";
@@ -46,6 +48,7 @@ import {
   getConfigPath,
   getOrCreateConversation,
   getStatePath,
+  resolveDataDir,
   conversationHost, type Host,
   isCodexEnabled,
   loadConfig,
@@ -222,6 +225,8 @@ export const TOOLS = [
             "attach",
             "fork",
             "reset",
+            "workflow_options",
+            "set_workflow",
             "set_contract",
             "adjudicate",
             "verify_scope",
@@ -254,7 +259,9 @@ export const TOOLS = [
         acceptance: { type: "array", items: { type: "string" }, description: "Acceptance criteria list for action=set_contract." },
         acceptance_commands: { type: "object", description: "Exact required commands keyed by acceptance criterion." },
         review_required: { type: "boolean" },
-        workflow_id: { type: "string", description: "Optional named workflow ID or auto for set_contract. Omit to use the configured selection." },
+        workflow_id: { type: "string", description: "For set_workflow use the user's selected profile ID, auto or off. For set_contract omit to follow this session." },
+        workflow_scope: { type: "string", enum: ["session", "project", "forget"], description: "Default session. Only remember or forget this host's workspace preference on explicit request." },
+        confirm_workflow: { type: "boolean", description: "Required for set_workflow. Set true only after the user chooses a workflow." },
         expected_scope: { type: "array", items: { type: "string" }, description: "Expected relative paths/prefixes for action=set_contract." },
         non_goals: { type: "array", items: { type: "string" }, description: "Explicit non-goals/hard constraints for action=set_contract." },
         supersedes_version: { type: "integer", description: "Prior version superseded by this contract version." },
@@ -502,6 +509,21 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
     const role = optionalString(args, "role")?.trim();
     const cwd = optionalString(args, "cwd")?.trim();
 
+    if (action === "prepare_workflow" && host === "pi") {
+      return updateSessionWorkflow(client.store,sessionId,cwd,{action:"start",resume:args.resume === true});
+    }
+    if (action === "workflow_options") {
+      return { ...sessionWorkflow(state,config,sessionId,cwd), options:workflowOptions(config) };
+    }
+    if (action === "set_workflow") {
+      if (args.confirm_workflow !== true) throw new OrchestratorError("USER_CONFIRMATION_REQUIRED", "Ask the user to choose the workflow first");
+      const scope = args.workflow_scope ?? "session";
+      if (scope !== "session" && scope !== "project" && scope !== "forget") throw new OrchestratorError("INVALID_ARGUMENT", "Invalid workflow scope");
+      const {options: _options, ...choice} = await updateSessionWorkflow(client.store,sessionId,cwd,{
+        action:"choose",selection:requiredString(args,"workflow_id").trim(),scope,
+      });
+      return choice;
+    }
     if (action === "enable" || action === "disable") {
       return client.store.mutate((state) => {
         const conv = getOrCreateConversation(state, sessionId);
@@ -540,14 +562,19 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         })
       );
       const managed = ownValue(state.managed, sessionId);
+      const choice = sessionWorkflow(state,config,sessionId,cwd);
+      const sessionJobs = Object.values(jobs(state)).filter(j => j.conversationId === sessionId);
+      const summarize = (j: typeof sessionJobs[number]) => ({ job_id: j.jobId, role: j.role, phase: j.phase, request_id: j.requestId });
       return {
-        conversationId: sessionId, host,
+        conversationId: sessionId, host, workflowChoice: choice,
         enabled: isCodexEnabled(sessionId, cwd ? [cwd] : [], cwd, config, state),
         explicitEnabled: conv?.enabled ?? null,
         cwd: conv?.cwd ?? null,
         configuredRoles: config.roles,
-        workflows: config.workflows ?? DEFAULT_WORKFLOWS,
+        workflows: { ...(config.workflows ?? DEFAULT_WORKFLOWS), selection:choice.selection },
         roles: rolesSummary,
+        activeJobs: sessionJobs.filter(reserved).map(summarize),
+        recentJobs: sessionJobs.sort((a,b) => (b.acceptedSeq ?? 0) - (a.acceptedSeq ?? 0)).slice(0, 8).map(summarize),
         pendingInteractions: answerableInteractions(state, sessionId),
         ...(managed && {
           managed: {
@@ -691,8 +718,15 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         const key = contractKey(taskId, version);
         const existing = ownValue(managed.contracts, key);
         // Replay the original policy even if the user has edited or deleted the template.
-        const workflow = existing ? existing.workflow : selectWorkflow(loadConfig().workflows ?? DEFAULT_WORKFLOWS,
-          requestedFlow, requestedTier, goal, expectedScope, acceptance);
+        const workflow = existing ? existing.workflow : (() => {
+          const current = loadConfig();
+          const choice = requireWorkflow(st,current,sessionId,targetCwd);
+          if (requestedFlow && (choice.source === "session" || choice.source === "project") && requestedFlow !== choice.selection) {
+            throw new OrchestratorError("WORKFLOW_SELECTION_CONFLICT", "Change the session workflow before registering a different flow");
+          }
+          return selectWorkflow({ ...(current.workflows ?? DEFAULT_WORKFLOWS), selection:choice.selection },
+            requestedFlow || undefined, requestedTier, goal, expectedScope, acceptance);
+        })();
         if (existing && ((requestedFlow && requestedFlow !== "auto" && requestedFlow !== workflow?.id) ||
             (requestedTier && workflow && requestedTier !== workflow.tier))) {
           throw new OrchestratorError("CONTRACT_VERSION_CONFLICT", "Workflow and risk tier are fixed for this contract version");
@@ -1237,6 +1271,24 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
   throw new Error(`Unknown tool: ${name}`);
 }
 
+const agy = process.env.CODEX_ORCHESTRATOR_AGY_NATIVE === "1" ? new AgyWakeup() : undefined;
+
+async function dispatchTool(name: string, args: Record<string, unknown>, signal?: AbortSignal) {
+  const autoStart = process.env.CODEX_ORCHESTRATOR_USE_BROKER === "1";
+  if (!autoStart && !process.env.CODEX_ORCHESTRATOR_BROKER_SOCKET?.trim()) {
+    if (agy) throw new OrchestratorError("BROKER_REQUIRED", "AGY native background tasks require the shared Broker");
+    return { isError: false, body: await handleToolCall(name, args) };
+  }
+  const socket = resolveBrokerSocketPath();
+  const info = autoStart ? await ensureBroker(socket) : await brokerRequest(socket, "ping", {}, 2000);
+  checkWorkflowBroker(info, name, args);
+  if (signal && (!isRecord(info) || typeof info.dataDir !== "string" || !samePath(info.dataDir, resolveDataDir()))) {
+    throw new OrchestratorError("BROKER_DIRECTORY_MISMATCH", "AGY and Broker must share CODEX_ORCHESTRATOR_DATA_DIR");
+  }
+  signal?.throwIfAborted();
+  return callToolViaBroker(socket, name, args);
+}
+
 async function handleRpcMessage(msg: Record<string, unknown>): Promise<void> {
   const id = msg.id;
   const method = typeof msg.method === "string" ? msg.method : "";
@@ -1246,7 +1298,7 @@ async function handleRpcMessage(msg: Record<string, unknown>): Promise<void> {
   >;
 
   if (id === undefined) {
-    // Notification (e.g. notifications/initialized) — no response needed.
+    if (method === "notifications/cancelled" && validRpcId(params.requestId)) agy?.cancel(params.requestId);
     return;
   }
 
@@ -1274,7 +1326,7 @@ async function handleRpcMessage(msg: Record<string, unknown>): Promise<void> {
     }
 
     if (method === "tools/list") {
-      writeJsonLine({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
+      writeJsonLine({ jsonrpc: "2.0", id, result: { tools: agy ? agyTools(TOOLS) : TOOLS } });
       return;
     }
 
@@ -1284,28 +1336,19 @@ async function handleRpcMessage(msg: Record<string, unknown>): Promise<void> {
         isRecord(params.arguments) ? params.arguments : {}
       ) as Record<string, unknown>;
       try {
-        const useBroker = Boolean(process.env.CODEX_ORCHESTRATOR_BROKER_SOCKET?.trim()) || process.env.CODEX_ORCHESTRATOR_USE_BROKER === "1";
-        if (useBroker) {
-          const socket = resolveBrokerSocketPath();
-          if (process.env.CODEX_ORCHESTRATOR_USE_BROKER === "1") await ensureBroker(socket);
-          const proxied = await callToolViaBroker(socket, toolName, toolArgs);
-          writeJsonLine({
-            jsonrpc: "2.0",
-            id,
-            result: {
-              content: [{ type: "text", text: JSON.stringify(proxied.body, null, 2) }],
-              isError: proxied.isError,
-            },
-          });
-          return;
-        }
-        const result = await handleToolCall(toolName, toolArgs);
+        if (!validRpcId(id)) throw new OrchestratorError("INVALID_ARGUMENT", "Invalid MCP request ID");
+        const result = agy?.handles(toolName)
+          ? await agy.run(id, toolName, toolArgs, explicitConversationId(toolArgs),
+              (args, signal) => dispatchTool(toolName, args, signal))
+          : await dispatchTool(toolName, toolArgs);
+        if (!result) return;
+        if (agy && isRecord(result.body)) delete result.body.waitCommand;
         writeJsonLine({
           jsonrpc: "2.0",
           id,
           result: {
-            content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-            isError: false,
+            content: [{ type: "text", text: JSON.stringify(result.body, null, 2) }],
+            isError: result.isError,
           },
         });
       } catch (err) {
@@ -1368,6 +1411,7 @@ export function startMcpServer(): void {
   const shutdown = () => {
     if (outputClosed) return;
     outputClosed = true;
+    agy?.close();
     rl.close();
     process.stdin.destroy();
     void serverClient.shutdown().catch((error) => {

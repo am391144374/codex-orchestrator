@@ -123,7 +123,10 @@ try {
   assert.equal(rev.model, custom.models.review);
   assert.equal(requests('thread/start').at(-1).serviceTier,'default');
   assert.equal((await review(ref, "rev1")).job_id, rev.job_id);
-  assert.equal((await status()).reviews, 1);
+  const afterReview = await status();
+  assert.equal(afterReview.reviews, 1);
+  await session("set_workflow", { workflow_id:"off", confirm_workflow:true });
+  assert.deepEqual(await status(), afterReview);
   const adjudicate = closed => session("adjudicate", { contract_version:1, findings:[{ finding_id:"F1", decision:"ACCEPT", rationale:"verified", evidence_ref:"npm test passed", source_job_id:rev.job_id, closed }] });
   await adjudicate(false);
   assert.equal((await status()).next, "confirm_fix");
@@ -133,6 +136,10 @@ try {
   assert.equal(fix.model, custom.models.fix);
   assert.equal(requests('turn/start').at(-1).serviceTierForTurn,'priority');
   assert.notEqual(impl.threadId, fix.threadId);
+  const afterFix = await status();
+  assert.equal(afterFix.fixes, 1);
+  await session("set_workflow", { workflow_id:"quick", confirm_workflow:true });
+  assert.deepEqual(await status(), afterFix);
   await turn(ref, "fix", { accepted_finding_ids:["F1"] }, "WORKFLOW_FIX_LIMIT");
   await adjudicate(true);
   await complete(fix, rev, "EVIDENCE_REQUIRED");
@@ -144,6 +151,7 @@ try {
   const newer = await register("heavy", { ...args, version:2, supersedes_version:1, supersedes_note:"New scope" });
   assert.equal(newer.workflow.id, "quick");
   assert.equal(newer.workflow.reviews, 0);
+  await session("set_workflow", { workflow_id:"auto", confirm_workflow:true });
   assert.equal((await register("explicit", { workflow_id:"auto", risk_tier:"complex" })).workflow.id, "careful");
   console.log("PASS workflow selection, stage gates, models, immutable contracts, idempotency, review/fix limits and completion");
 } finally {

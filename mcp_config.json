@@ -5,7 +5,15 @@
       "args": [
         "${PLUGIN_ROOT}/dist/mcp-server.js"
       ],
+      "timeoutSeconds": -1,
+      "tools": {
+        "codex_turn": { "eager": true, "background": "always" },
+        "codex_review": { "eager": true, "background": "always" },
+        "codex_reply": { "eager": true, "background": "always" },
+        "codex_watch": { "eager": true, "background": "always" }
+      },
       "env": {
+        "CODEX_ORCHESTRATOR_AGY_NATIVE": "1",
         "CODEX_BIN": "codex",
         "CODEX_ORCHESTRATOR_USE_BROKER": "1"
       }

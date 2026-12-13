@@ -27,7 +27,7 @@ pi.cmd list
 - **多角色持久线程**：内置 `dev`（实现）、`review`（只读独立审查）、`research`（只读调研）角色，各角色维护独立的 Codex Thread，避免调研、开发与审查互相污染上下文。
 - **瘦协调器与零轮询唤醒**：
   - 通过 `context_files` 按文件路径传参，避免在 Prompt 中粘贴大段源码或日志。
-  - Pi 原生扩展自动订阅任务事件。AGY 支持 `async: true` 异步提交，返回 `waitCommand`（`dist/wait-job.js`）。后台命令通过本地 Socket 等待任务完成、失败或需要交互，默认无超时，等待期间不轮询。
+  - Pi 原生扩展自动订阅任务事件。AGY 通过原生 MCP 后台任务接收完成、失败、中断和交互通知。等待期间不轮询，也无需在 AGY 沙箱中启动 Shell 监听脚本。
   - 超长输出默认压缩并持久化落盘（`outputTruncated: true` + `fullOutputPath`），可按需通过 `codex_result(full=true)` 读取完整内容。
 - **交互审批与安全门禁**：
   - 完整承接 Codex 原生交互请求（命令审批、文件变更审批、权限授予、用户输入、Elicitation）。
@@ -117,7 +117,15 @@ pnpm build
       "args": [
         "${PLUGIN_ROOT}/dist/mcp-server.js"
       ],
+      "timeoutSeconds": -1,
+      "tools": {
+        "codex_turn": { "eager": true, "background": "always" },
+        "codex_review": { "eager": true, "background": "always" },
+        "codex_reply": { "eager": true, "background": "always" },
+        "codex_watch": { "eager": true, "background": "always" }
+      },
       "env": {
+        "CODEX_ORCHESTRATOR_AGY_NATIVE": "1",
         "CODEX_BIN": "codex",
         "CODEX_ORCHESTRATOR_USE_BROKER": "1"
       }
@@ -125,6 +133,16 @@ pnpm build
   }
 }
 ```
+
+### AGY 原生事件唤醒
+
+新版模板将派发、审查、审批回复和恢复订阅配置为 [AGY 原生 MCP 后台工具](https://antigravity.google/docs/mcp/)。旧安装请一起更新上面的 `tools`、`timeoutSeconds`、`env` 及插件 Hooks，保留本机的 Node 和 Codex 路径。任务结束后再升级共享 Broker，重新启动 AGY，并确认工具列表出现 `codex_watch`。
+
+1. AGY 调用 `codex_turn` 或 `codex_review` 后即可结束当前轮次。宿主负责后台任务，插件的 MCP 进程将请求异步交给 Broker 并订阅对应任务的 Socket。完成、失败、中断或等待审批时，MCP 返回结果，AGY 负责恢复原会话。
+2. 需要用户操作时，AGY 用 `ask_question` 展示选项。提交 `codex_reply` 后自动等待下一次交互或最终结果。无需设置 `async`、`timeout_sec` 或执行 `waitCommand`。
+3. 取消 AGY 后台任务或关闭窗口仅会断开监听。重新打开原会话后，先查一次 `codex_session(action="status")`，根据 `activeJobs` 和 `recentJobs` 找回任务 ID。已有待审批事项时优先处理。确认原监听已丢失且任务仍在运行时，调用一次 `codex_watch(conversation_id=..., job_id=...)`。已结束的任务用 `codex_result` 读取。停止 Codex 执行需要单独使用 `interrupt`。
+
+`timeoutSeconds: -1` 按 AGY 的服务器级配置同时关闭该 MCP 的连接、工具列表和工具调用超时。插件内部的派发、连接检查仍有超时限制，等待事件本身没有截止时间。仅在支持原生后台工具的宿主上启用这组配置。通用 MCP 安装保留原来的 8 个工具和命令行等待方式。Pi 扩展直接使用 Broker，不读取这份 AGY 配置。
 
 ### 启用 Antigravity 插件
 
@@ -176,9 +194,23 @@ MCP 可通过 `codex_models` 查看 `serviceTiers`。角色配置示例为 `code
 
 在 Windows 上从源码打包需要 Rust MSVC x64、Visual Studio C++ 构建工具、Windows SDK 和系统 tar。安装项目依赖后运行 `pnpm desktop:win`。macOS 交叉打包需要 Rust 的 `x86_64-pc-windows-gnu` 目标、cargo-zigbuild、Zig、LLVM 工具和 bsdtar。GNU 包附带 WebView2Loader.dll，MSVC 静态链接加载器。打包后运行 `pnpm test:desktop:win` 可核对 PE 架构，并在隔离目录使用包内 Node 脚本验证面板、模拟派发和结果读取。
 
+### 为当前会话选择流程
+
+| 宿主 | 什么时候选 | 如何切换 |
+| --- | --- | --- |
+| Pi | 新建交互会话后、首次输入前，终端显示选择框 | 输入 `/codex-flow`，底部显示当前模式 |
+| AGY | 输入首个委派需求后，主模型根据 SessionStart 提示调用 `ask_question` | 告诉 AGY “切换本会话的 Codex 流程” |
+
+可选「智能编排」、任意已保存的模式或「关闭流程」。Pi 选中后可预览简单、常规和复杂任务的阶段、角色、模型、推理强度、速度和审批策略。AGY 可通过 `codex_session(action="workflow_options")` 获取同一份预览。Pi 选择器和难度估算均在本地运行。AGY 的启动 Hook 只注入提示，选择框依赖主模型调用工具。
+
+- 默认仅对当前会话生效。「记住此项目」让同一宿主在相同工作目录下新开的窗口直接使用该流程。Pi 可再次选择并清除项目偏好，AGY 可在对话中要求忘记此项目的偏好。
+- Monitor → 开发流程 → 启动偏好可分别设置 Pi、AGY 是否询问及默认流程，还可设置恢复会话、记住项目和显示提示。修改后点击「保存流程」。已有合同固定使用登记时的快照，切换仅影响后续新任务。新任务依次采用会话选择、该宿主的项目偏好、宿主默认和全局默认。
+- Pi 按 Esc 暂缓首次选择后，运行 `/codex-flow` 继续。待选期间 Broker 拒绝新的委派和合同登记，仍可读取结果、答复审批和中断已有任务。恢复会话默认沿用已选模式。已删除的模式需要重新选择。
+- Pi 的 RPC、非交互模式和可识别的子代理跳过启动选择。AGY 的 Hook 并不保证传入交互模式或父会话信息。对 `agy -p`、无人值守脚本或未标识的子代理，请在启动进程前设置 `CODEX_ORCHESTRATOR_SKIP_PICKER=1`，或在面板中关闭相应宿主的「新会话询问」。该开关不会清除已在等待选择的会话。
+
 ### 配置开发流程
 
-在「开发流程」中选择固定模式或按难度自动选择。可新增、复制、重命名、删除自定义模式，修改难度映射后点击「保存流程」。默认关闭，保留原委派方式。开启后，开发任务必须通过 `codex_session(action="set_contract")` 登记。AGY 按返回的流程派发各阶段，Broker 负责校验阶段、模型绑定和轮数。面板显示任务采用的模式、当前阶段和已用次数。
+在「开发流程」中选择固定模式或按难度自动选择。可新增、复制、重命名、删除自定义模式，修改难度映射后点击「保存流程」。全局默认值为「关闭流程」，新交互会话默认询问。启用流程后，开发任务必须通过 `codex_session(action="set_contract")` 登记。宿主按返回的流程派发各阶段，Broker 负责校验阶段、模型绑定和轮数。面板显示任务采用的模式、当前阶段和已用次数。
 
 | 默认映射 | 模式 | 先调研 | 审查上限 | 修复上限 |
 | --- | --- | --- | --- | --- |
@@ -189,7 +221,7 @@ MCP 可通过 `codex_models` 查看 `serviceTiers`。角色配置示例为 `code
 - 自动选择优先使用 `risk_tier`。未指定时，本地根据目标、预期范围和验收项估算。权限、迁移、并发等高风险关键词或范围、验收项任一达到 5 项时按复杂处理。单个 md、txt、rst 文档且验收项不超过 2 项的低风险修改可判为简单，其余默认常规。无需额外模型请求。
 - 可为调研、开发、审查、修复分别指定模型，留空时沿用分级路由和角色默认值。流程按角色与模型复用独立线程。切换模型时宿主需要提供必要上下文。
 - 关闭审查对应 `maxReviews=0`，验收证据仍须有效。开启后初审和复审均计数，修复前需要留出一次复审。每次派发修复算一轮，重复请求和派发前被拒的作业不重复计数。达到上限仍有未解决项时停下处理。阻断项裁决仍需用户确认。
-- `codex_config(action="get")` 返回 `config.workflows`。使用 `set_workflows` 一次保存 `selection`（off、auto 或模式 ID）、`byTier` 和 `profiles`。登记时可指定 `workflow_id` 覆盖选择。每个合同版本固定所选模板和难度，`codex_session(action="status")` 的 `managed.workflow` 返回该版本的配置、已用轮数及下一步建议。
+- `codex_config(action="get")` 返回 `config.workflows`。使用 `set_workflows` 一次保存 `selection`（off、auto 或模式 ID）、`byTier`、`profiles` 和可选的 `startup`。登记时通常省略 `workflow_id`，指定值与会话或项目选择冲突时须先切换流程。每个合同版本固定所选模板和难度，`codex_session(action="status")` 的 `managed.workflow` 返回该版本的配置、已用轮数及下一步建议。
 
 ## 内置角色与默认分工
 
@@ -207,7 +239,8 @@ AGY 的 MCP 调用中，除全局工具 `codex_models` 与 `codex_config` 外，
 
 | 工具 | 作用 |
 | :--- | :--- |
-| `codex_turn` | 向指定角色（默认 `dev`）派发任务；支持 `context_files`、`request_id`、`async: true` 与 `timeout_sec`。 |
+| `codex_turn` | 向指定角色（默认 `dev`）派发任务，支持 `context_files` 和 `request_id`。AGY 原生模式自动后台执行。 |
+| `codex_watch` | 仅在 AGY 原生模式提供。按会话和任务 ID 恢复监听，无需重新派发。 |
 | `codex_review` | 在只读 `review` 线程中发起独立审查（支持 `custom` / `uncommittedChanges` / `baseBranch` / `commit` 目标）。 |
 | `codex_reply` | 响应挂起的交互请求（`awaiting_interaction`），提交审批决定、权限授予或用户选择。 |
 | `codex_session` | 管理会话生命周期与可选受管工作流（见下表）。 |
@@ -218,7 +251,9 @@ AGY 的 MCP 调用中，除全局工具 `codex_models` 与 `codex_config` 外，
 
 ### `codex_session` 常用动作
 
-- **基础会话管理**：`enable` / `disable`（启停当前会话编排）、`status`（查看角色绑定、Token 用量与挂起交互）、`wait`（同步等待切片，默认 60s，上限 90s）、`interrupt`（按用户要求中断任务）。
+- **会话流程**　`status.workflowChoice` 显示选择、来源和待选状态。AGY 在用户明确选择后调用 `set_workflow`，传入 `workflow_id`、`confirm_workflow=true` 和 `workflow_scope`（默认 `session`，记住项目用 `project`，清除项目偏好用 `forget`）。Pi 仅通过交互命令修改。
+
+- **基础会话管理**：`enable` / `disable`（启停当前会话编排）、`status`（查看角色绑定、Token 用量与挂起交互）、`wait`（通用 MCP 兼容模式的同步等待切片，默认 60s，上限 90s）、`interrupt`（按用户要求中断任务）。
 - **线程绑定管理**：`attach`（绑定已有 Codex 线程，校验归属、空闲态、工作区与配置）、`fork`（基于现有角色线程派生子线程）、`reset`（需 `confirm_reset: true`，解绑空闲角色槽位但保留历史线程与结果）。
 - **可选受管验收**：`set_contract`（注册/升级任务契约与工作区基线）、`adjudicate`（记录审查发现裁决 `ACCEPT` / `REJECT` / `DEFER` / `NEEDS_EVIDENCE`）、`verify_scope`（核对当前 diff 是否超出预期范围）、`list_tasks` / `switch_task` / `update_task` / `close_managed`。
 
@@ -234,8 +269,8 @@ AGY 的 MCP 调用中，除全局工具 `codex_models` 与 `codex_config` 外，
 
 ### 不确定派发与异常恢复
 
-- **`DISPATCH_UNKNOWN`**：表示请求可能已发往 Codex App Server 但尚未收到确认。请保留原 `job_id` 与 `request_id`，在所属会话窗口中通过 `codex_session(action="wait")` 或 `codex_result` 对账，不要盲目重发或重置。
-- **后台等待**  在原会话后台执行返回的 `waitCommand`。命令通过 `--data-dir` 定位任务快照，已有结果可直接读取。运行中的任务通过 Unix Domain Socket 或 Windows 命名管道连接到负责该任务的 MCP 或 Broker。连接意外断开时重新核对快照，仍在运行时最多重连一次。若返回 `DISPATCH_UNKNOWN`，保留原任务 ID 并按上面的步骤对账。
+- **`DISPATCH_UNKNOWN`**：表示请求可能已发往 Codex App Server 但尚未收到确认。请保留原 `job_id` 与 `request_id`，在所属会话窗口中通过 `codex_session(action="status")` 和 `codex_result` 对账，不要盲目重发或重置。
+- **通用 MCP 兼容模式**  未开启 AGY 原生模式时，可传入 `async: true` 并在有权限连接本地 Socket 的终端执行返回的 `waitCommand`。命令通过 `--data-dir` 定位任务快照，已有结果可直接读取。运行中的任务通过 Unix Domain Socket 或 Windows 命名管道连接到负责该任务的 MCP 或 Broker。连接意外断开时重新核对快照，仍在运行时最多重连一次。若返回 `DISPATCH_UNKNOWN`，保留原任务 ID 并按上面的步骤对账。
 - **存储短暂不可用**：若终端落盘或目录 `fsync` 失败，恢复存储访问后在原会话窗口重试 `wait` / `result` 即可补齐落盘。
 - **锁清理与备份**：记录了已退出进程 PID 的快照锁会自动回收；无归属锁或损坏的 JSON 请先备份原文件并确认相关 MCP / Codex 进程状态后再手动恢复。
 - **跨版本升级与旧版迁移**：在升级或回滚前，请先等待活跃任务结束并停止所有共用同一数据目录的 MCP 与 App Server 进程，同时备份数据目录。若存在历史 `conversations.default` 绑定，可在所有写入进程停止后，先核验并迁移至真实 `conversationId` 再重启。

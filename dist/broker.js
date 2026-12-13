@@ -57,7 +57,7 @@ export function attachBrokerStream(stream, client, onShutdown, openMonitor) {
         const method = typeof msg.method === "string" ? msg.method : "";
         const params = isRecord(msg.params) ? msg.params : {};
         if (method === "ping") {
-            send({ jsonrpc: "2.0", id, result: { ok: true, pid: process.pid, hosts: ["agy", "pi"], dataDir: resolveDataDir() } });
+            send({ jsonrpc: "2.0", id, result: { ok: true, pid: process.pid, hosts: ["agy", "pi"], sessionWorkflows: true, dataDir: resolveDataDir() } });
             return;
         }
         if (method === "monitor/open" && openMonitor) {

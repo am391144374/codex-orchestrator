@@ -92,6 +92,7 @@ try {
         const event=JSON.parse(line);
         if(event.type==='extension_error'||event.isError||event.success===false||event.message?.errorMessage) throw Error(JSON.stringify(event).slice(0,1300));
         if(event.type==='extension_ui_request' && event.method==='select') {
+          assert.ok(event.options.some(option=>option.includes('方案 B')), 'RPC must only prompt for the pending Codex interaction');
           if(stage==='submit') prompted=true;
           else {
             assert.equal(stage,'resume');

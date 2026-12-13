@@ -1,5 +1,8 @@
 import { OrchestratorError } from "./app-server-transport.js";
 import { isServiceTier } from "./model-router.js";
+export const DEFAULT_STARTUP = {
+    pi: { ask: true }, agy: { ask: true }, restore: true, rememberProjects: true, showStatus: true,
+};
 export const DEFAULT_WORKFLOWS = {
     selection: "off",
     byTier: { simple: "quick", normal: "standard", complex: "careful" },
@@ -23,10 +26,21 @@ export function validWorkflows(value) {
     if (!record(value) || !record(value.byTier) || !Array.isArray(value.profiles) || !value.profiles.length ||
         !value.profiles.every(p => validProfile(p) && Object.keys(p).every(k => ["id", "name", "researchFirst", "maxReviews", "maxFixes", "models", "serviceTiers"].includes(k))))
         return false;
-    if (Object.keys(value).some(k => !["selection", "byTier", "profiles"].includes(k)) ||
+    if (Object.keys(value).some(k => !["selection", "byTier", "profiles", "startup"].includes(k)) ||
         Object.keys(value.byTier).some(k => !tier(k)))
         return false;
     const ids = new Set(value.profiles.map(p => p.id));
+    const startup = value.startup;
+    if (startup !== undefined) {
+        if (!record(startup) || Object.keys(startup).some(k => !Object.hasOwn(DEFAULT_STARTUP, k)) ||
+            typeof startup.restore !== "boolean" || typeof startup.rememberProjects !== "boolean" || typeof startup.showStatus !== "boolean")
+            return false;
+        for (const pref of [startup.pi, startup.agy]) {
+            if (!record(pref) || typeof pref.ask !== "boolean" || Object.keys(pref).some(k => !["ask", "selection"].includes(k)) ||
+                (pref.selection !== undefined && pref.selection !== "off" && pref.selection !== "auto" && !ids.has(pref.selection)))
+                return false;
+        }
+    }
     const map = value.byTier;
     return ids.size === value.profiles.length && (value.selection === "auto" || value.selection === "off" || ids.has(value.selection)) &&
         ["simple", "normal", "complex"].every(key => ids.has(map[key]));

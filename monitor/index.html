@@ -46,9 +46,26 @@
     <div class="actions"><span id="dirty" hidden>未保存</span><button class="primary" id="saveFlows" data-icon="check">保存流程</button></div>
   </div>
   <section class="panel assignment">
-    <label>选择方式<select id="selection"></select></label>
+    <label>全局默认流程<select id="selection"></select></label>
     <div id="mapping"></div><small id="selectionNote"></small>
   </section>
+  <details class="panel startup" id="startup">
+    <summary>启动偏好 <small id="startupSummary"></small></summary>
+    <div class="hosts">
+      <div><strong>Pi</strong><small>交互终端启动时选择</small>
+        <label class="switch">新会话询问<input type="checkbox" id="ask-pi"></label>
+        <label>默认流程<select id="default-pi"></select></label></div>
+      <div><strong>AGY</strong><small>首次输入需求后选择</small>
+        <label class="switch">新会话询问<input type="checkbox" id="ask-agy"></label>
+        <label>默认流程<select id="default-agy"></select></label></div>
+    </div>
+    <div class="startupFlags">
+      <label class="switch">恢复会话时沿用选择<input id="restore" type="checkbox"></label>
+      <label class="switch">允许记住项目偏好<input id="rememberProjects" type="checkbox"></label>
+      <label class="switch">显示会话流程提示<input id="showStatus" type="checkbox"></label>
+    </div>
+    <small>已记住的项目会跳过询问。子代理和非交互任务可直接使用默认流程。</small>
+  </details>
   <div class="editor">
     <section class="panel library"><div class="line"><h2>流程模式</h2><button id="newFlow" data-icon="plus" class="text">新增</button></div><div id="profiles"></div></section>
     <section class="panel settings">

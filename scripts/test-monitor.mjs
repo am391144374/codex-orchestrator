@@ -111,6 +111,8 @@ try {
   const workflows = initial.settings.workflows;
   assert.equal(workflows.selection, "off");
   assert.equal((await save({ workflows:{ ...workflows, selection:"absent" } })).status, 400);
+  assert.equal(workflows.startup.pi.ask,true);
+  assert.equal((await save({ workflows:{ ...workflows, startup:{...workflows.startup,agy:{ask:false,selection:'absent'}} } })).status,400);
   workflows.selection = "auto";
   assert.equal((await save({ workflows })).status, 200);
   const registered = await call("codex_session", { conversation_id, action:"set_contract", task_id:"sample", version:1,
@@ -185,6 +187,11 @@ try {
       assert.match(await page.textContent("#details"), /快速交付/);
       await page.click("#workflows");
       assert.equal(await page.inputValue("#selection"), "auto");
+      await page.click('#startup summary');
+      await page.uncheck('#ask-pi');
+      await page.selectOption('#default-pi','standard');
+      await page.selectOption('#default-agy','auto');
+      await page.uncheck('#showStatus');
       await page.click("#newFlow");
       await page.fill("#flowName", "定制开发");
       await page.check("#researchFirst");
@@ -214,6 +221,12 @@ try {
       await page.locator("#details .completed").waitFor();
       await page.click("#workflows");
       assert.equal(await page.locator("#mapping select").nth(1).inputValue(), id);
+      await page.click('#startup summary');
+      assert.equal(await page.isChecked('#ask-pi'),false);
+      assert.equal(await page.isChecked('#ask-agy'),true);
+      assert.equal(await page.isChecked('#showStatus'),false);
+      assert.equal(await page.inputValue('#default-pi'),'standard');
+      assert.equal(await page.inputValue('#default-agy'),'auto');
       await page.click('#profiles [data-id="' + id + '"]');
       assert.equal(await page.inputValue("#flowName"), "定制开发");
       assert.equal(await page.inputValue("#maxReviews"), "4");

@@ -5,7 +5,7 @@ import path from "node:path";
 import { conversationHost, isRecord, loadConfig } from "./config.js";
 import { jobs } from "./job-store.js";
 import { handleToolCall } from "./mcp-server.js";
-import { DEFAULT_WORKFLOWS } from "./workflow.js";
+import { DEFAULT_STARTUP, DEFAULT_WORKFLOWS } from "./workflow.js";
 const phases = {
     preparing: "准备线程", running: "执行中", cancelling: "正在中断", awaiting_interaction: "等待交互",
     completed: "已完成", interrupted: "已中断", failed: "执行失败", unknown: "需要核对", rejected: "派发失败",
@@ -68,7 +68,7 @@ function updateCard(row, event) {
 function settings() {
     const { roles, experimental, workflows } = loadConfig();
     return {
-        workflows: workflows ?? DEFAULT_WORKFLOWS,
+        workflows: { ...(workflows ?? DEFAULT_WORKFLOWS), startup: workflows?.startup ?? DEFAULT_STARTUP },
         roles: Object.fromEntries(Object.entries(roles).map(([role, r]) => [role, { model: r.model, reasoningEffort: r.reasoningEffort, serviceTier: r.serviceTier }])),
         adaptive: experimental?.adaptiveModelRouting ?? false, tiers: experimental?.routingTiers ?? {},
     };
