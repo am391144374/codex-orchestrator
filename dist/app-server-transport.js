@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { resolveCodexLaunch } from "./codex-launch.js";
 // Version of the CLI used to generate src/protocol. The running server can differ.
-export const CODEX_PROTOCOL_VERSION = "0.177.3";
+export const CODEX_PROTOCOL_VERSION = "0.177.4";
 export function codexRuntimeInfo(command, userAgent) {
     // Only the first product token is the App Server. The suffix contains the client version.
     const version = userAgent?.match(/^codex-orchestrator\/(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)(?:\s|$)/)?.[1] ?? null;

@@ -332,7 +332,7 @@ node scripts/test-e2e.mjs live --allow-live \
   --expected-version <codex-version>
 ```
 
-- **协议类型更新**：当前协议由 Codex CLI `0.177.3` 生成。重新生成时先用 `codex --version` 确认 PATH 中的版本，同时更新 `src/app-server-transport.ts` 中的 `CODEX_PROTOCOL_VERSION` 及对应测试。
+- **协议类型更新**：当前协议已用 Codex CLI `0.177.4` 重新生成并核对，类型定义与 `0.177.3` 一致。重新生成时先用 `codex --version` 确认 PATH 中的版本，同时更新 `src/app-server-transport.ts` 中的 `CODEX_PROTOCOL_VERSION` 及对应测试。
 
 ```bash
 pnpm run generate-protocol

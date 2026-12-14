@@ -7,7 +7,7 @@ import type { InitializeParams } from "./protocol/InitializeParams.js";
 import type { InitializeResponse } from "./protocol/InitializeResponse.js";
 
 // Version of the CLI used to generate src/protocol. The running server can differ.
-export const CODEX_PROTOCOL_VERSION = "0.177.3";
+export const CODEX_PROTOCOL_VERSION = "0.177.4";
 
 export function codexRuntimeInfo(command: string, userAgent?: string) {
   // Only the first product token is the App Server. The suffix contains the client version.

@@ -208,7 +208,7 @@ function dispatch(message, mode) {
   const { id, method, params } = message;
   switch (method) {
     case "initialize":
-      send(result(id, { userAgent: "codex-orchestrator/0.177.3 (mock) test (codex-orchestrator; 0.1.1)", codexHome: "/tmp", platformFamily: "unix", platformOs: "macos" }));
+      send(result(id, { userAgent: "codex-orchestrator/0.177.4 (mock) test (codex-orchestrator; 0.1.1)", codexHome: "/tmp", platformFamily: "unix", platformOs: "macos" }));
       break;
     case "initialized":
       break;

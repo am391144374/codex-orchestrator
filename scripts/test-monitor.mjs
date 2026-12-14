@@ -36,8 +36,8 @@ try {
   assert.equal((await fetch(origin + "/events")).status, 401);
   assert.equal((await fetch(origin + "/runtime")).status, 401);
   const runtime = await (await fetch(origin + "/runtime", {headers})).json();
-  assert.deepEqual(runtime, {command:process.execPath, version:"0.177.3",protocolVersion:"0.177.3",compatibility:"match"});
-  assert.equal(codexRuntimeInfo("codex", "codex-orchestrator/0.171.0 (client 0.177.3)").compatibility, "different");
+  assert.deepEqual(runtime, {command:process.execPath, version:"0.177.4",protocolVersion:"0.177.4",compatibility:"match"});
+  assert.equal(codexRuntimeInfo("codex", "codex-orchestrator/0.177.3 (client 0.177.4)").compatibility, "different");
   assert.equal(codexRuntimeInfo("codex", "codex-orchestrator/0.178.0-alpha.3 (test)").version, "0.178.0-alpha.3");
   assert.equal(codexRuntimeInfo("codex", "unknown (codex-orchestrator; 0.1.1)").compatibility, "unknown");
   assert.equal((await fetch(origin + "/models", { headers:{ ...headers, Origin:"https://other.invalid" } })).status, 403);
@@ -137,7 +137,7 @@ try {
       await page.click("#catalog");
       await page.getByText("已读取 2 个模型", { exact:false }).waitFor();
       await page.getByText("版本一致").waitFor();
-      assert.match(await page.textContent('#runtime'), /Codex 0.177.3/);
+      assert.ok((await page.textContent('#runtime')).includes('Codex 0.177.4'));
       assert.equal(await page.textContent('#executable'),process.execPath);
       assert.equal(await page.locator('#role-dev .effort option[value="persistent"]').count(),0);
       await page.selectOption("#role-review .effort", "persistent");
